@@ -7971,6 +7971,52 @@ function isAgentCall(payload) {
 	if (typeof payload.input === "string") return false;
 	return payload.input.some((item) => "role" in item && item.role === "assistant" || item.type === "function_call_output" || item.type === "function_call" || item.type === "reasoning");
 }
+/**
+* Copilot's encrypted reasoning content is bound to its short-lived API
+* token. Clients can legitimately retain it in a multi-turn Responses
+* history, but it becomes invalid as soon as that token rotates. Remove it
+* only at the Copilot provider boundary: reasoning IDs and summaries, normal
+* messages, function calls, and function call results must remain intact.
+*/
+function sanitiseCopilotResponsesPayload(payload) {
+	if (typeof payload.input === "string") return {
+		payload,
+		removedEncryptedContent: false
+	};
+	if (!payload.input.some((item) => item.type === "reasoning" && Object.hasOwn(item, "encrypted_content"))) return {
+		payload,
+		removedEncryptedContent: false
+	};
+	const input = payload.input.map((item) => {
+		if (item.type !== "reasoning" || !Object.hasOwn(item, "encrypted_content")) return item;
+		const { encrypted_content: _encryptedContent,...reasoning } = item;
+		return reasoning;
+	});
+	return {
+		payload: {
+			...payload,
+			input
+		},
+		removedEncryptedContent: true
+	};
+}
+/** A narrowly-scoped detector for Copilot's stale encrypted-reasoning 400. */
+async function isEncryptedContentVerificationError(response) {
+	if (response.status !== 400) return false;
+	try {
+		const errorText = (await response.clone().text()).toLowerCase();
+		return errorText.includes("invalid_encrypted_content") || errorText.includes("encrypted content") && (errorText.includes("could not be verified") || errorText.includes("could not be decrypted") || errorText.includes("could not be parsed"));
+	} catch {
+		return false;
+	}
+}
+function sendResponsesRequest(url, headers, payload) {
+	return fetch(url, {
+		method: "POST",
+		headers,
+		body: JSON.stringify(payload)
+	});
+}
 const createResponses = async (payload, onUpstream) => {
 	if (!state.copilotToken) throw new Error("Copilot token not found");
 	const enableVision = inputHasImages(payload);
@@ -7980,19 +8026,22 @@ const createResponses = async (payload, onUpstream) => {
 		"X-Initiator": initiator
 	};
 	const url = `${copilotBaseUrl(state)}/responses`;
-	const response = await fetch(url, {
-		method: "POST",
-		headers,
-		body: JSON.stringify(payload)
-	});
+	const sanitised = sanitiseCopilotResponsesPayload(payload);
+	let upstreamPayload = sanitised.payload;
+	let response = await sendResponsesRequest(url, headers, upstreamPayload);
+	if (sanitised.removedEncryptedContent && await isEncryptedContentVerificationError(response)) {
+		consola.warn("[responses] Copilot rejected encrypted reasoning content; retrying once without it");
+		upstreamPayload = sanitiseCopilotResponsesPayload(payload).payload;
+		response = await sendResponsesRequest(url, headers, upstreamPayload);
+	}
 	if (onUpstream) try {
-		const responseBody = payload.stream ? void 0 : await response.clone().text();
+		const responseBody = upstreamPayload.stream ? void 0 : await response.clone().text();
 		onUpstream({
 			req: {
 				method: "POST",
 				url,
 				headers,
-				body: payload
+				body: upstreamPayload
 			},
 			res: {
 				status: response.status,
@@ -8007,7 +8056,7 @@ const createResponses = async (payload, onUpstream) => {
 		consola.error("Failed to create responses", response);
 		throw new HTTPError("Failed to create responses", response);
 	}
-	if (payload.stream) return events(response);
+	if (upstreamPayload.stream) return events(response);
 	return await response.json();
 };
 

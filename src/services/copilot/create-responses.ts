@@ -58,6 +58,80 @@ export function isAgentCall(payload: ResponsesPayload): boolean {
   )
 }
 
+interface SanitisedResponsesPayload {
+  payload: ResponsesPayload
+  removedEncryptedContent: boolean
+}
+
+/**
+ * Copilot's encrypted reasoning content is bound to its short-lived API
+ * token. Clients can legitimately retain it in a multi-turn Responses
+ * history, but it becomes invalid as soon as that token rotates. Remove it
+ * only at the Copilot provider boundary: reasoning IDs and summaries, normal
+ * messages, function calls, and function call results must remain intact.
+ */
+export function sanitiseCopilotResponsesPayload(
+  payload: ResponsesPayload,
+): SanitisedResponsesPayload {
+  if (typeof payload.input === "string") {
+    return { payload, removedEncryptedContent: false }
+  }
+
+  const removedEncryptedContent = payload.input.some(
+    (item) =>
+      item.type === "reasoning" && Object.hasOwn(item, "encrypted_content"),
+  )
+  if (!removedEncryptedContent) {
+    return { payload, removedEncryptedContent: false }
+  }
+
+  const input = payload.input.map((item) => {
+    if (
+      item.type !== "reasoning"
+      || !Object.hasOwn(item, "encrypted_content")
+    ) {
+      return item
+    }
+
+    const { encrypted_content: _encryptedContent, ...reasoning } = item
+    return reasoning
+  })
+
+  return { payload: { ...payload, input }, removedEncryptedContent: true }
+}
+
+/** A narrowly-scoped detector for Copilot's stale encrypted-reasoning 400. */
+async function isEncryptedContentVerificationError(
+  response: Response,
+): Promise<boolean> {
+  if (response.status !== 400) return false
+
+  try {
+    const errorText = (await response.clone().text()).toLowerCase()
+    return (
+      errorText.includes("invalid_encrypted_content")
+      || (errorText.includes("encrypted content")
+        && (errorText.includes("could not be verified")
+          || errorText.includes("could not be decrypted")
+          || errorText.includes("could not be parsed")))
+    )
+  } catch {
+    return false
+  }
+}
+
+function sendResponsesRequest(
+  url: string,
+  headers: Record<string, string>,
+  payload: ResponsesPayload,
+): Promise<Response> {
+  return fetch(url, {
+    method: "POST",
+    headers,
+    body: JSON.stringify(payload),
+  })
+}
+
 // ---------------------------------------------------------------------------
 // Service client
 // ---------------------------------------------------------------------------
@@ -78,20 +152,33 @@ export const createResponses = async (
   }
 
   const url = `${copilotBaseUrl(state)}/responses`
-  const response = await fetch(url, {
-    method: "POST",
-    headers,
-    body: JSON.stringify(payload),
-  })
+  const sanitised = sanitiseCopilotResponsesPayload(payload)
+  let upstreamPayload = sanitised.payload
+  let response = await sendResponsesRequest(url, headers, upstreamPayload)
+
+  // The normal path already removes token-bound ciphertext before the first
+  // request. Keep one constrained retry as a guard for malformed/replayed
+  // histories that still trigger Copilot's exact encrypted-content failure.
+  // Never retry unrelated 400s or issue more than this one additional call.
+  if (
+    sanitised.removedEncryptedContent
+    && (await isEncryptedContentVerificationError(response))
+  ) {
+    consola.warn(
+      "[responses] Copilot rejected encrypted reasoning content; retrying once without it",
+    )
+    upstreamPayload = sanitiseCopilotResponsesPayload(payload).payload
+    response = await sendResponsesRequest(url, headers, upstreamPayload)
+  }
 
   // Trace upstream-leg capture (task #25). Error bodies are captured too —
   // they're small and tell us why upstream rejected the request.
   if (onUpstream) {
     try {
       const responseBody =
-        payload.stream ? undefined : await response.clone().text()
+        upstreamPayload.stream ? undefined : await response.clone().text()
       onUpstream({
-        req: { method: "POST", url, headers, body: payload },
+        req: { method: "POST", url, headers, body: upstreamPayload },
         res: {
           status: response.status,
           headers: response.headers,
@@ -108,7 +195,7 @@ export const createResponses = async (
     throw new HTTPError("Failed to create responses", response)
   }
 
-  if (payload.stream) {
+  if (upstreamPayload.stream) {
     return events(response)
   }
 
