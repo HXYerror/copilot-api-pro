@@ -1,6 +1,6 @@
 {
   "version": "0.8.0",
-  "branch": "master",
-  "commit": "f17608c",
-  "commit_time": "2026-07-22T00:31:41+08:00"
+  "branch": "fix/bunx-chat-token-limit-bundle",
+  "commit": "1557f0f",
+  "commit_time": "2026-11-30T23:49:24+08:00"
 }

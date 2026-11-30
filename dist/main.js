@@ -6879,6 +6879,18 @@ const getTokenCount = async (payload, model) => {
 
 //#endregion
 //#region src/services/copilot/create-chat-completions.ts
+function sanitiseCopilotChatPayload(payload) {
+	const { max_tokens: legacyLimit, max_completion_tokens: completionLimit,...rest } = payload;
+	if (!isNullish(completionLimit) && !/^gemini(?:-|$)/i.test(payload.model)) return {
+		...rest,
+		max_completion_tokens: completionLimit
+	};
+	const limit = completionLimit ?? legacyLimit ?? state.models?.data.find((model) => model.id === payload.model)?.capabilities.limits.max_output_tokens;
+	return isNullish(limit) ? rest : {
+		...rest,
+		max_tokens: limit
+	};
+}
 const createChatCompletions = async (payload, onUpstream) => {
 	if (!state.copilotToken) throw new Error("Copilot token not found");
 	const enableVision = payload.messages.some((x) => typeof x.content !== "string" && x.content?.some((x$1) => x$1.type === "image_url"));
@@ -6887,10 +6899,11 @@ const createChatCompletions = async (payload, onUpstream) => {
 		...copilotHeaders(state, enableVision),
 		"X-Initiator": isAgentCall$1 ? "agent" : "user"
 	};
+	const sanitised = sanitiseCopilotChatPayload(payload);
 	const upstreamPayload = payload.stream === true && payload.stream_options === void 0 ? {
-		...payload,
+		...sanitised,
 		stream_options: { include_usage: true }
-	} : payload;
+	} : sanitised;
 	const url = `${copilotBaseUrl(state)}/chat/completions`;
 	const response = await fetch(url, {
 		method: "POST",
@@ -6958,18 +6971,11 @@ async function handleCompletion$1(c) {
 		consola.warn("Failed to calculate token count:", error);
 	}
 	if (state.manualApprove) await awaitApproval();
-	if (isNullish(payload.max_tokens)) {
-		payload = {
-			...payload,
-			max_tokens: selectedModel?.capabilities.limits.max_output_tokens
-		};
-		consola.debug("Set max_tokens to:", JSON.stringify(payload.max_tokens));
-	}
 	const onUpstream = c.var.trace_capture_upstream;
-	const aliasDefault = models[clientAlias]?.default_effort;
-	if (!payload.reasoning_effort && aliasDefault && aliasDefault !== "") {
+	const aliasDefault = Object.hasOwn(models, clientAlias) && models[clientAlias].default_effort;
+	if (!payload.reasoning_effort && aliasDefault) {
 		const e = aliasDefault === "xhigh" || aliasDefault === "max" ? "high" : aliasDefault;
-		consola.debug(`[alias-effort] injecting reasoning_effort=${e} (alias=${clientAlias})`);
+		consola.debug(`[alias-effort] reasoning_effort=${e} for ${clientAlias}`);
 		payload = {
 			...payload,
 			reasoning_effort: e
