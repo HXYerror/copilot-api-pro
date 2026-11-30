@@ -15,7 +15,6 @@ import { checkRateLimit } from "~/lib/rate-limit"
 import { withKeepalive } from "~/lib/sse-keepalive"
 import { state } from "~/lib/state"
 import { getTokenCount } from "~/lib/tokenizer"
-import { isNullish } from "~/lib/utils"
 import { isModelAllowed } from "~/middleware/auth"
 import {
   createChatCompletions,
@@ -97,14 +96,6 @@ export async function handleCompletion(
 
   if (state.manualApprove) await awaitApproval()
 
-  if (isNullish(payload.max_tokens)) {
-    payload = {
-      ...payload,
-      max_tokens: selectedModel?.capabilities.limits.max_output_tokens,
-    }
-    consola.debug("Set max_tokens to:", JSON.stringify(payload.max_tokens))
-  }
-
   // Pull the trace upstream-capture sink off the context if debug is active
   // (set by src/middleware/trace.ts). undefined when no debug → no overhead.
   const onUpstream = (c.var as { trace_capture_upstream?: UpstreamCaptureFn })
@@ -113,13 +104,12 @@ export async function handleCompletion(
   // Per-alias default effort: inject when client didn't supply reasoning_effort.
   // OpenAI chat-completions only accepts low/medium/high — collapse "xhigh"
   // and "max" down to "high" for this endpoint.
-  const aliasDefault = models[clientAlias]?.default_effort
-  if (!payload.reasoning_effort && aliasDefault && aliasDefault !== "") {
+  const aliasDefault =
+    Object.hasOwn(models, clientAlias) && models[clientAlias].default_effort
+  if (!payload.reasoning_effort && aliasDefault) {
     const e =
       aliasDefault === "xhigh" || aliasDefault === "max" ? "high" : aliasDefault
-    consola.debug(
-      `[alias-effort] injecting reasoning_effort=${e} (alias=${clientAlias})`,
-    )
+    consola.debug(`[alias-effort] reasoning_effort=${e} for ${clientAlias}`)
     payload = { ...payload, reasoning_effort: e }
     // Tell telemetry the effective thinking level so the Logs row reflects
     // what actually went upstream (not the empty body the client sent).
