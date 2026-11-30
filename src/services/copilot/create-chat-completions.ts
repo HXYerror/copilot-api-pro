@@ -4,6 +4,7 @@ import { events } from "fetch-event-stream"
 import { copilotHeaders, copilotBaseUrl } from "~/lib/api-config"
 import { HTTPError } from "~/lib/error"
 import { state } from "~/lib/state"
+import { isNullish } from "~/lib/utils"
 
 /**
  * Optional callback for capturing the proxy→Copilot leg of a request.
@@ -23,6 +24,28 @@ export type UpstreamCaptureFn = (capture: {
     body: unknown
   }
 }) => void
+
+function sanitiseCopilotChatPayload(payload: ChatCompletionsPayload) {
+  const {
+    max_tokens: legacyLimit,
+    max_completion_tokens: completionLimit,
+    ...rest
+  } = payload
+
+  // These fields are mutually exclusive. Prefer the newer client field when
+  // both are provided, but use the legacy wire field for Copilot Gemini.
+  if (!isNullish(completionLimit) && !/^gemini(?:-|$)/i.test(payload.model)) {
+    return { ...rest, max_completion_tokens: completionLimit }
+  }
+
+  const limit =
+    completionLimit
+    ?? legacyLimit
+    ?? state.models?.data.find((model) => model.id === payload.model)
+      ?.capabilities.limits.max_output_tokens
+
+  return isNullish(limit) ? rest : { ...rest, max_tokens: limit }
+}
 
 export const createChatCompletions = async (
   payload: ChatCompletionsPayload,
@@ -48,6 +71,8 @@ export const createChatCompletions = async (
     "X-Initiator": isAgentCall ? "agent" : "user",
   }
 
+  const sanitised = sanitiseCopilotChatPayload(payload)
+
   // Issue #34 (F3.A): for streaming requests, ask upstream to emit a final
   // chunk with usage stats so the telemetry middleware can record real token
   // counts.  Preserve caller intent — if the client already supplied
@@ -57,8 +82,8 @@ export const createChatCompletions = async (
   // https://github.com/ericc-ch/copilot-api/issues/34
   const upstreamPayload: ChatCompletionsPayload =
     payload.stream === true && payload.stream_options === undefined ?
-      { ...payload, stream_options: { include_usage: true } }
-    : payload
+      { ...sanitised, stream_options: { include_usage: true } }
+    : sanitised
 
   const url = `${copilotBaseUrl(state)}/chat/completions`
   const response = await fetch(url, {
@@ -189,6 +214,7 @@ export interface ChatCompletionsPayload {
   temperature?: number | null
   top_p?: number | null
   max_tokens?: number | null
+  max_completion_tokens?: number | null
   stop?: string | Array<string> | null
   n?: number | null
   stream?: boolean | null
