@@ -134,6 +134,25 @@ The Docker image includes:
 - Health check for container monitoring
 - Pinned base image version for reproducible builds
 
+## Antigravity CLI (Gemini text)
+
+In the proxy's Models settings, add an enabled alias named `gemini-4-carbon`
+pointing to the upstream `gemini-4-carbon` model, if it is available for your
+Copilot account. Use a proxy API key scoped to that alias.
+
+```sh
+export GOOGLE_GEMINI_BASE_URL=http://127.0.0.1:4141
+# Set GEMINI_API_KEY to your copilot-api-pro key (not a Google or GitHub key).
+agy --settings '{"modelProvider":"gemini"}' --model gemini-4-carbon \
+  --mode plan --print "Reply with AGY_PROXY_OK only. Do not call tools."
+```
+
+The proxy serves Gemini's `generateContent` JSON and `streamGenerateContent`
+SSE endpoints under `/v1beta/models/`. The latter emits one buffered completion
+event. Text history is supported; tool execution, multimodal parts and Gemini
+thinking controls are not translated. Use the `x-goog-api-key` header (as
+`agy` does) or a Bearer token; URL query keys are not accepted.
+
 ## Using with npx
 
 You can run the project directly using npx:

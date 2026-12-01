@@ -47,6 +47,7 @@ import consola from "consola"
 import { randomUUID } from "node:crypto"
 
 import { getConfig } from "~/lib/config-store"
+import { redactGeminiQuery } from "~/lib/gemini-api"
 import { isDebugActive } from "~/services/keys"
 import { writeTrace, type TraceLeg } from "~/services/trace-writer"
 
@@ -214,7 +215,7 @@ async function captureRequest(
   }
   return {
     method: raw.method,
-    url: raw.url,
+    url: redactGeminiQuery(raw.url),
     headers: headersToObj(raw.headers),
     body,
   }
