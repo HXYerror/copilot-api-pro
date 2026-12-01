@@ -954,8 +954,8 @@ function csrfCookieValue(token) {
 /** Extract CSRF token from cookie string */
 function extractCsrfCookie(cookieHeader) {
 	if (!cookieHeader) return void 0;
-	for (const part of cookieHeader.split(";")) {
-		const [name, ...rest] = part.trim().split("=");
+	for (const part$1 of cookieHeader.split(";")) {
+		const [name, ...rest] = part$1.trim().split("=");
 		if (name.trim() === CSRF_COOKIE) return rest.join("=").trim();
 	}
 }
@@ -1035,8 +1035,8 @@ function clearSessionCookieValue() {
 /** Extract the session id from the Cookie header. */
 function extractSessionId(cookieHeader) {
 	if (!cookieHeader) return void 0;
-	for (const part of cookieHeader.split(";")) {
-		const [name, ...rest] = part.trim().split("=");
+	for (const part$1 of cookieHeader.split(";")) {
+		const [name, ...rest] = part$1.trim().split("=");
 		if (name.trim() === SESSION_COOKIE) return rest.join("=").trim();
 	}
 }
@@ -1221,317 +1221,7 @@ function generateEnvScript(envVars, commandToRun = "") {
 }
 
 //#endregion
-//#region src/admin/layout.tsx
-const ADMIN_SECURITY_HEADERS = {
-	"Content-Security-Policy": "default-src 'self'; frame-ancestors 'none'; form-action 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'",
-	"X-Frame-Options": "DENY",
-	"Referrer-Policy": "no-referrer",
-	"X-Content-Type-Options": "nosniff"
-};
-const Layout = ({ title = "Admin", active, csrfToken, debugKeyCount = 0, children }) => {
-	return /* @__PURE__ */ jsxs("html", {
-		lang: "en",
-		children: [/* @__PURE__ */ jsxs("head", { children: [
-			/* @__PURE__ */ jsx("meta", { charset: "utf-8" }),
-			/* @__PURE__ */ jsx("meta", {
-				name: "viewport",
-				content: "width=device-width, initial-scale=1.0"
-			}),
-			/* @__PURE__ */ jsxs("title", { children: [title, " — Copilot API Admin"] }),
-			/* @__PURE__ */ jsx("link", {
-				rel: "stylesheet",
-				href: "/admin/assets/style.css"
-			})
-		] }), /* @__PURE__ */ jsxs("body", { children: [
-			/* @__PURE__ */ jsxs("header", {
-				class: "admin-header",
-				children: [
-					/* @__PURE__ */ jsx("div", {
-						class: "admin-header__brand",
-						children: /* @__PURE__ */ jsx("a", {
-							href: "/admin",
-							children: "Copilot API"
-						})
-					}),
-					/* @__PURE__ */ jsx("nav", {
-						class: "admin-nav",
-						children: [
-							{
-								href: "/admin",
-								label: "Overview",
-								key: "index"
-							},
-							{
-								href: "/admin/keys",
-								label: "Keys",
-								key: "keys"
-							},
-							{
-								href: "/admin/usage",
-								label: "Usage",
-								key: "usage"
-							},
-							{
-								href: "/admin/audit",
-								label: "Audit",
-								key: "audit"
-							},
-							{
-								href: "/admin/traces",
-								label: "Traces",
-								key: "traces"
-							},
-							{
-								href: "/admin/settings",
-								label: "Settings",
-								key: "settings"
-							}
-						].map((item) => /* @__PURE__ */ jsx("a", {
-							href: item.href,
-							class: `admin-nav__link${active === item.key ? " admin-nav__link--active" : ""}`,
-							children: item.label
-						}, item.key))
-					}),
-					/* @__PURE__ */ jsxs("form", {
-						method: "post",
-						action: "/admin/session/logout",
-						class: "admin-header__logout",
-						children: [csrfToken && /* @__PURE__ */ jsx("input", {
-							type: "hidden",
-							name: "csrf_token",
-							value: csrfToken
-						}), /* @__PURE__ */ jsx("button", {
-							type: "submit",
-							children: "Logout"
-						})]
-					})
-				]
-			}),
-			debugKeyCount > 0 && /* @__PURE__ */ jsxs("div", {
-				class: "debug-banner",
-				role: "alert",
-				children: [
-					"⚠️ ",
-					/* @__PURE__ */ jsx("strong", { children: "Debug mode active" }),
-					" on ",
-					debugKeyCount,
-					" key",
-					debugKeyCount === 1 ? "" : "s",
-					" — prompts & responses are being persisted in plaintext. ",
-					/* @__PURE__ */ jsx("a", {
-						href: "/admin/keys",
-						children: "Review →"
-					})
-				]
-			}),
-			/* @__PURE__ */ jsx("main", {
-				class: "admin-main",
-				children
-			}),
-			/* @__PURE__ */ jsx("footer", {
-				class: "admin-footer",
-				children: /* @__PURE__ */ jsx("span", { children: "Copilot API Admin" })
-			})
-		] })]
-	});
-};
-const LoginLayout = ({ children }) => /* @__PURE__ */ jsxs("html", {
-	lang: "en",
-	children: [/* @__PURE__ */ jsxs("head", { children: [
-		/* @__PURE__ */ jsx("meta", { charset: "utf-8" }),
-		/* @__PURE__ */ jsx("meta", {
-			name: "viewport",
-			content: "width=device-width, initial-scale=1.0"
-		}),
-		/* @__PURE__ */ jsx("title", { children: "Login — Copilot API Admin" }),
-		/* @__PURE__ */ jsx("link", {
-			rel: "stylesheet",
-			href: "/admin/assets/style.css"
-		})
-	] }), /* @__PURE__ */ jsx("body", {
-		class: "login-page",
-		children: /* @__PURE__ */ jsx("main", {
-			class: "login-main",
-			children
-		})
-	})]
-});
-
-//#endregion
-//#region src/admin/audit/page.tsx
-function pad2(n) {
-	return String(n).padStart(2, "0");
-}
-function formatTs(ts) {
-	const d = new Date(ts);
-	return `${d.getUTCFullYear()}-${pad2(d.getUTCMonth() + 1)}-${pad2(d.getUTCDate())} ${pad2(d.getUTCHours())}:${pad2(d.getUTCMinutes())}:${pad2(d.getUTCSeconds())} UTC`;
-}
-function shortKeyId(id) {
-	if (id.startsWith("__")) return id;
-	if (id.length <= 8) return id;
-	return `…${id.slice(-8)}`;
-}
-function describeChange(ev) {
-	if (ev.target) return ev.target;
-	return "";
-}
-const Pager = ({ date, action, limit, offset, total, hasMore }) => {
-	const qs = (off) => {
-		const params = new URLSearchParams();
-		params.set("date", date);
-		if (action) params.set("action", action);
-		params.set("limit", String(limit));
-		params.set("offset", String(off));
-		return `?${params.toString()}`;
-	};
-	const prevOff = Math.max(0, offset - limit);
-	const nextOff = offset + limit;
-	const showingFrom = total === 0 ? 0 : offset + 1;
-	const showingTo = Math.min(offset + limit, total);
-	return /* @__PURE__ */ jsxs("div", {
-		class: "audit-pager",
-		children: [/* @__PURE__ */ jsxs("span", {
-			class: "muted",
-			children: [
-				"Showing ",
-				showingFrom,
-				"–",
-				showingTo,
-				" of ",
-				total
-			]
-		}), /* @__PURE__ */ jsxs("div", {
-			class: "audit-pager__buttons",
-			children: [offset > 0 && /* @__PURE__ */ jsx("a", {
-				class: "btn",
-				href: qs(prevOff),
-				children: "← Prev"
-			}), hasMore && /* @__PURE__ */ jsx("a", {
-				class: "btn",
-				href: qs(nextOff),
-				children: "Next →"
-			})]
-		})]
-	});
-};
-const AuditPage = ({ csrfToken, date, actionFilter, events: events$1, total, limit, offset, hasMore, availableActions }) => /* @__PURE__ */ jsx(Layout, {
-	title: "Audit",
-	active: "audit",
-	csrfToken,
-	children: /* @__PURE__ */ jsxs("div", {
-		class: "audit-page",
-		children: [
-			/* @__PURE__ */ jsx("h1", { children: "Audit log" }),
-			/* @__PURE__ */ jsxs("p", {
-				class: "muted",
-				children: [
-					"Append-only JSONL at",
-					" ",
-					/* @__PURE__ */ jsx("code", { children: "~/.local/share/copilot-api/audit-YYYY-MM-DD.jsonl" }),
-					". Records admin actions (key CRUD, debug toggle, config edits) and security events (auth rejections, no-auth boot)."
-				]
-			}),
-			/* @__PURE__ */ jsxs("form", {
-				method: "get",
-				action: "/admin/audit",
-				class: "audit-filter",
-				children: [
-					/* @__PURE__ */ jsxs("label", { children: [/* @__PURE__ */ jsx("span", { children: "Date" }), /* @__PURE__ */ jsx("input", {
-						type: "date",
-						name: "date",
-						value: date,
-						required: true
-					})] }),
-					/* @__PURE__ */ jsxs("label", { children: [/* @__PURE__ */ jsx("span", { children: "Action" }), /* @__PURE__ */ jsxs("select", {
-						name: "action",
-						children: [/* @__PURE__ */ jsx("option", {
-							value: "",
-							children: "(all)"
-						}), availableActions.map((a) => /* @__PURE__ */ jsx("option", {
-							value: a,
-							selected: a === actionFilter,
-							children: a
-						}, a))]
-					})] }),
-					/* @__PURE__ */ jsx("input", {
-						type: "hidden",
-						name: "limit",
-						value: String(limit)
-					}),
-					/* @__PURE__ */ jsx("button", {
-						type: "submit",
-						class: "btn btn-primary",
-						children: "Apply"
-					}),
-					/* @__PURE__ */ jsx("a", {
-						class: "btn",
-						href: "/admin/audit",
-						children: "Reset"
-					})
-				]
-			}),
-			events$1.length === 0 ? /* @__PURE__ */ jsxs("p", {
-				class: "muted",
-				children: [
-					"No audit events for ",
-					/* @__PURE__ */ jsx("code", { children: date }),
-					actionFilter ? /* @__PURE__ */ jsxs(Fragment, { children: [
-						" ",
-						"with action ",
-						/* @__PURE__ */ jsx("code", { children: actionFilter })
-					] }) : "",
-					"."
-				]
-			}) : /* @__PURE__ */ jsxs("table", {
-				class: "audit-table",
-				children: [/* @__PURE__ */ jsx("thead", { children: /* @__PURE__ */ jsxs("tr", { children: [
-					/* @__PURE__ */ jsx("th", { children: "Time (UTC)" }),
-					/* @__PURE__ */ jsx("th", { children: "Actor" }),
-					/* @__PURE__ */ jsx("th", { children: "Tier" }),
-					/* @__PURE__ */ jsx("th", { children: "Action" }),
-					/* @__PURE__ */ jsx("th", { children: "Target" }),
-					/* @__PURE__ */ jsx("th", { children: "IP" })
-				] }) }), /* @__PURE__ */ jsx("tbody", { children: events$1.map((ev, i) => /* @__PURE__ */ jsxs("tr", { children: [
-					/* @__PURE__ */ jsx("td", {
-						class: "mono",
-						children: formatTs(ev.ts)
-					}),
-					/* @__PURE__ */ jsx("td", {
-						class: "mono",
-						children: shortKeyId(ev.actor_key_id)
-					}),
-					/* @__PURE__ */ jsx("td", { children: /* @__PURE__ */ jsx("span", {
-						class: `badge badge-${ev.actor_tier}`,
-						children: ev.actor_tier
-					}) }),
-					/* @__PURE__ */ jsx("td", {
-						class: "mono",
-						children: ev.action
-					}),
-					/* @__PURE__ */ jsx("td", {
-						class: "mono",
-						children: describeChange(ev)
-					}),
-					/* @__PURE__ */ jsx("td", {
-						class: "mono",
-						children: ev.ip ?? ""
-					})
-				] }, `${ev.ts}-${i}`)) })]
-			}),
-			/* @__PURE__ */ jsx(Pager, {
-				date,
-				action: actionFilter,
-				limit,
-				offset,
-				total,
-				hasMore
-			})
-		]
-	})
-});
-
-//#endregion
-//#region src/admin/audit/route.tsx
+//#region src/admin/api/audit.ts
 function parseDateParam$1(dateParam) {
 	if (dateParam !== void 0 && /^\d{4}-\d{2}-\d{2}$/.test(dateParam)) return dateParam;
 	return todayDateStr$1();
@@ -1566,82 +1256,14 @@ function readAuditEvents$1(dateStr, actionFilter) {
 	}
 	return events$1.reverse();
 }
-const auditAdminRoute = new Hono();
-auditAdminRoute.get("/", (c) => {
+const auditApiRoute = new Hono();
+auditApiRoute.get("/", (c) => {
 	const dateStr = parseDateParam$1(c.req.query("date"));
 	const actionFilterRaw = c.req.query("action");
 	const actionFilter = actionFilterRaw && actionFilterRaw.length > 0 ? actionFilterRaw : void 0;
 	const limit = Math.max(1, Math.min(500, parseIntParam$1(c.req.query("limit"), 100)));
 	const offset = Math.max(0, parseIntParam$1(c.req.query("offset"), 0));
 	const events$1 = readAuditEvents$1(dateStr, actionFilter);
-	const total = events$1.length;
-	const page = events$1.slice(offset, offset + limit);
-	const hasMore = offset + limit < total;
-	const availableActions = [...new Set(events$1.map((e) => e.action))].sort();
-	const accept = c.req.header("accept") ?? "";
-	if (accept.includes("application/json") && !accept.includes("text/html")) return c.json({
-		events: page,
-		total,
-		has_more: hasMore
-	});
-	const session = c.get("session");
-	return c.html(/* @__PURE__ */ jsx(AuditPage, {
-		csrfToken: session.csrf_token,
-		date: dateStr,
-		actionFilter: actionFilter ?? "",
-		events: page,
-		total,
-		limit,
-		offset,
-		hasMore,
-		availableActions
-	}), 200, ADMIN_SECURITY_HEADERS);
-});
-
-//#endregion
-//#region src/admin/api/audit.ts
-function parseDateParam(dateParam) {
-	if (dateParam !== void 0 && /^\d{4}-\d{2}-\d{2}$/.test(dateParam)) return dateParam;
-	return todayDateStr$1();
-}
-function parseIntParam(raw, fallback) {
-	if (raw === void 0) return fallback;
-	const n = Number.parseInt(raw, 10);
-	return Number.isFinite(n) ? n : fallback;
-}
-function isValidEvent(parsed) {
-	return parsed !== null && typeof parsed === "object" && "ts" in parsed && "actor_key_id" in parsed && "action" in parsed;
-}
-function readAuditEvents(dateStr, actionFilter) {
-	const filePath = auditFilePath(dateStr);
-	let raw;
-	try {
-		raw = fs$1.readFileSync(filePath, "utf8");
-	} catch {
-		return [];
-	}
-	const events$1 = [];
-	for (const line of raw.split("\n")) {
-		const trimmed = line.trim();
-		if (!trimmed) continue;
-		let parsed;
-		try {
-			parsed = JSON.parse(trimmed);
-		} catch {
-			continue;
-		}
-		if (isValidEvent(parsed) && (actionFilter === void 0 || parsed.action === actionFilter)) events$1.push(parsed);
-	}
-	return events$1.reverse();
-}
-const auditApiRoute = new Hono();
-auditApiRoute.get("/", (c) => {
-	const dateStr = parseDateParam(c.req.query("date"));
-	const actionFilterRaw = c.req.query("action");
-	const actionFilter = actionFilterRaw && actionFilterRaw.length > 0 ? actionFilterRaw : void 0;
-	const limit = Math.max(1, Math.min(500, parseIntParam(c.req.query("limit"), 100)));
-	const offset = Math.max(0, parseIntParam(c.req.query("offset"), 0));
-	const events$1 = readAuditEvents(dateStr, actionFilter);
 	const total = events$1.length;
 	const page = events$1.slice(offset, offset + limit);
 	const hasMore = offset + limit < total;
@@ -3087,6 +2709,384 @@ apiApp.route("/logs", logsRoute);
 apiApp.route("/models", modelsRoute);
 apiApp.route("/audit", auditApiRoute);
 apiApp.route("/settings", settingsApiRoute);
+
+//#endregion
+//#region src/admin/layout.tsx
+const ADMIN_SECURITY_HEADERS = {
+	"Content-Security-Policy": "default-src 'self'; frame-ancestors 'none'; form-action 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'",
+	"X-Frame-Options": "DENY",
+	"Referrer-Policy": "no-referrer",
+	"X-Content-Type-Options": "nosniff"
+};
+const Layout = ({ title = "Admin", active, csrfToken, debugKeyCount = 0, children }) => {
+	return /* @__PURE__ */ jsxs("html", {
+		lang: "en",
+		children: [/* @__PURE__ */ jsxs("head", { children: [
+			/* @__PURE__ */ jsx("meta", { charset: "utf-8" }),
+			/* @__PURE__ */ jsx("meta", {
+				name: "viewport",
+				content: "width=device-width, initial-scale=1.0"
+			}),
+			/* @__PURE__ */ jsxs("title", { children: [title, " — Copilot API Admin"] }),
+			/* @__PURE__ */ jsx("link", {
+				rel: "stylesheet",
+				href: "/admin/assets/style.css"
+			})
+		] }), /* @__PURE__ */ jsxs("body", { children: [
+			/* @__PURE__ */ jsxs("header", {
+				class: "admin-header",
+				children: [
+					/* @__PURE__ */ jsx("div", {
+						class: "admin-header__brand",
+						children: /* @__PURE__ */ jsx("a", {
+							href: "/admin",
+							children: "Copilot API"
+						})
+					}),
+					/* @__PURE__ */ jsx("nav", {
+						class: "admin-nav",
+						children: [
+							{
+								href: "/admin",
+								label: "Overview",
+								key: "index"
+							},
+							{
+								href: "/admin/keys",
+								label: "Keys",
+								key: "keys"
+							},
+							{
+								href: "/admin/usage",
+								label: "Usage",
+								key: "usage"
+							},
+							{
+								href: "/admin/audit",
+								label: "Audit",
+								key: "audit"
+							},
+							{
+								href: "/admin/traces",
+								label: "Traces",
+								key: "traces"
+							},
+							{
+								href: "/admin/settings",
+								label: "Settings",
+								key: "settings"
+							}
+						].map((item) => /* @__PURE__ */ jsx("a", {
+							href: item.href,
+							class: `admin-nav__link${active === item.key ? " admin-nav__link--active" : ""}`,
+							children: item.label
+						}, item.key))
+					}),
+					/* @__PURE__ */ jsxs("form", {
+						method: "post",
+						action: "/admin/session/logout",
+						class: "admin-header__logout",
+						children: [csrfToken && /* @__PURE__ */ jsx("input", {
+							type: "hidden",
+							name: "csrf_token",
+							value: csrfToken
+						}), /* @__PURE__ */ jsx("button", {
+							type: "submit",
+							children: "Logout"
+						})]
+					})
+				]
+			}),
+			debugKeyCount > 0 && /* @__PURE__ */ jsxs("div", {
+				class: "debug-banner",
+				role: "alert",
+				children: [
+					"⚠️ ",
+					/* @__PURE__ */ jsx("strong", { children: "Debug mode active" }),
+					" on ",
+					debugKeyCount,
+					" key",
+					debugKeyCount === 1 ? "" : "s",
+					" — prompts & responses are being persisted in plaintext. ",
+					/* @__PURE__ */ jsx("a", {
+						href: "/admin/keys",
+						children: "Review →"
+					})
+				]
+			}),
+			/* @__PURE__ */ jsx("main", {
+				class: "admin-main",
+				children
+			}),
+			/* @__PURE__ */ jsx("footer", {
+				class: "admin-footer",
+				children: /* @__PURE__ */ jsx("span", { children: "Copilot API Admin" })
+			})
+		] })]
+	});
+};
+const LoginLayout = ({ children }) => /* @__PURE__ */ jsxs("html", {
+	lang: "en",
+	children: [/* @__PURE__ */ jsxs("head", { children: [
+		/* @__PURE__ */ jsx("meta", { charset: "utf-8" }),
+		/* @__PURE__ */ jsx("meta", {
+			name: "viewport",
+			content: "width=device-width, initial-scale=1.0"
+		}),
+		/* @__PURE__ */ jsx("title", { children: "Login — Copilot API Admin" }),
+		/* @__PURE__ */ jsx("link", {
+			rel: "stylesheet",
+			href: "/admin/assets/style.css"
+		})
+	] }), /* @__PURE__ */ jsx("body", {
+		class: "login-page",
+		children: /* @__PURE__ */ jsx("main", {
+			class: "login-main",
+			children
+		})
+	})]
+});
+
+//#endregion
+//#region src/admin/audit/page.tsx
+function pad2(n) {
+	return String(n).padStart(2, "0");
+}
+function formatTs(ts) {
+	const d = new Date(ts);
+	return `${d.getUTCFullYear()}-${pad2(d.getUTCMonth() + 1)}-${pad2(d.getUTCDate())} ${pad2(d.getUTCHours())}:${pad2(d.getUTCMinutes())}:${pad2(d.getUTCSeconds())} UTC`;
+}
+function shortKeyId(id) {
+	if (id.startsWith("__")) return id;
+	if (id.length <= 8) return id;
+	return `…${id.slice(-8)}`;
+}
+function describeChange(ev) {
+	if (ev.target) return ev.target;
+	return "";
+}
+const Pager = ({ date, action, limit, offset, total, hasMore }) => {
+	const qs = (off) => {
+		const params = new URLSearchParams();
+		params.set("date", date);
+		if (action) params.set("action", action);
+		params.set("limit", String(limit));
+		params.set("offset", String(off));
+		return `?${params.toString()}`;
+	};
+	const prevOff = Math.max(0, offset - limit);
+	const nextOff = offset + limit;
+	const showingFrom = total === 0 ? 0 : offset + 1;
+	const showingTo = Math.min(offset + limit, total);
+	return /* @__PURE__ */ jsxs("div", {
+		class: "audit-pager",
+		children: [/* @__PURE__ */ jsxs("span", {
+			class: "muted",
+			children: [
+				"Showing ",
+				showingFrom,
+				"–",
+				showingTo,
+				" of ",
+				total
+			]
+		}), /* @__PURE__ */ jsxs("div", {
+			class: "audit-pager__buttons",
+			children: [offset > 0 && /* @__PURE__ */ jsx("a", {
+				class: "btn",
+				href: qs(prevOff),
+				children: "← Prev"
+			}), hasMore && /* @__PURE__ */ jsx("a", {
+				class: "btn",
+				href: qs(nextOff),
+				children: "Next →"
+			})]
+		})]
+	});
+};
+const AuditPage = ({ csrfToken, date, actionFilter, events: events$1, total, limit, offset, hasMore, availableActions }) => /* @__PURE__ */ jsx(Layout, {
+	title: "Audit",
+	active: "audit",
+	csrfToken,
+	children: /* @__PURE__ */ jsxs("div", {
+		class: "audit-page",
+		children: [
+			/* @__PURE__ */ jsx("h1", { children: "Audit log" }),
+			/* @__PURE__ */ jsxs("p", {
+				class: "muted",
+				children: [
+					"Append-only JSONL at",
+					" ",
+					/* @__PURE__ */ jsx("code", { children: "~/.local/share/copilot-api/audit-YYYY-MM-DD.jsonl" }),
+					". Records admin actions (key CRUD, debug toggle, config edits) and security events (auth rejections, no-auth boot)."
+				]
+			}),
+			/* @__PURE__ */ jsxs("form", {
+				method: "get",
+				action: "/admin/audit",
+				class: "audit-filter",
+				children: [
+					/* @__PURE__ */ jsxs("label", { children: [/* @__PURE__ */ jsx("span", { children: "Date" }), /* @__PURE__ */ jsx("input", {
+						type: "date",
+						name: "date",
+						value: date,
+						required: true
+					})] }),
+					/* @__PURE__ */ jsxs("label", { children: [/* @__PURE__ */ jsx("span", { children: "Action" }), /* @__PURE__ */ jsxs("select", {
+						name: "action",
+						children: [/* @__PURE__ */ jsx("option", {
+							value: "",
+							children: "(all)"
+						}), availableActions.map((a) => /* @__PURE__ */ jsx("option", {
+							value: a,
+							selected: a === actionFilter,
+							children: a
+						}, a))]
+					})] }),
+					/* @__PURE__ */ jsx("input", {
+						type: "hidden",
+						name: "limit",
+						value: String(limit)
+					}),
+					/* @__PURE__ */ jsx("button", {
+						type: "submit",
+						class: "btn btn-primary",
+						children: "Apply"
+					}),
+					/* @__PURE__ */ jsx("a", {
+						class: "btn",
+						href: "/admin/audit",
+						children: "Reset"
+					})
+				]
+			}),
+			events$1.length === 0 ? /* @__PURE__ */ jsxs("p", {
+				class: "muted",
+				children: [
+					"No audit events for ",
+					/* @__PURE__ */ jsx("code", { children: date }),
+					actionFilter ? /* @__PURE__ */ jsxs(Fragment, { children: [
+						" ",
+						"with action ",
+						/* @__PURE__ */ jsx("code", { children: actionFilter })
+					] }) : "",
+					"."
+				]
+			}) : /* @__PURE__ */ jsxs("table", {
+				class: "audit-table",
+				children: [/* @__PURE__ */ jsx("thead", { children: /* @__PURE__ */ jsxs("tr", { children: [
+					/* @__PURE__ */ jsx("th", { children: "Time (UTC)" }),
+					/* @__PURE__ */ jsx("th", { children: "Actor" }),
+					/* @__PURE__ */ jsx("th", { children: "Tier" }),
+					/* @__PURE__ */ jsx("th", { children: "Action" }),
+					/* @__PURE__ */ jsx("th", { children: "Target" }),
+					/* @__PURE__ */ jsx("th", { children: "IP" })
+				] }) }), /* @__PURE__ */ jsx("tbody", { children: events$1.map((ev, i) => /* @__PURE__ */ jsxs("tr", { children: [
+					/* @__PURE__ */ jsx("td", {
+						class: "mono",
+						children: formatTs(ev.ts)
+					}),
+					/* @__PURE__ */ jsx("td", {
+						class: "mono",
+						children: shortKeyId(ev.actor_key_id)
+					}),
+					/* @__PURE__ */ jsx("td", { children: /* @__PURE__ */ jsx("span", {
+						class: `badge badge-${ev.actor_tier}`,
+						children: ev.actor_tier
+					}) }),
+					/* @__PURE__ */ jsx("td", {
+						class: "mono",
+						children: ev.action
+					}),
+					/* @__PURE__ */ jsx("td", {
+						class: "mono",
+						children: describeChange(ev)
+					}),
+					/* @__PURE__ */ jsx("td", {
+						class: "mono",
+						children: ev.ip ?? ""
+					})
+				] }, `${ev.ts}-${i}`)) })]
+			}),
+			/* @__PURE__ */ jsx(Pager, {
+				date,
+				action: actionFilter,
+				limit,
+				offset,
+				total,
+				hasMore
+			})
+		]
+	})
+});
+
+//#endregion
+//#region src/admin/audit/route.tsx
+function parseDateParam(dateParam) {
+	if (dateParam !== void 0 && /^\d{4}-\d{2}-\d{2}$/.test(dateParam)) return dateParam;
+	return todayDateStr$1();
+}
+function parseIntParam(raw, fallback) {
+	if (raw === void 0) return fallback;
+	const n = Number.parseInt(raw, 10);
+	return Number.isFinite(n) ? n : fallback;
+}
+function isValidEvent(parsed) {
+	return parsed !== null && typeof parsed === "object" && "ts" in parsed && "actor_key_id" in parsed && "action" in parsed;
+}
+function readAuditEvents(dateStr, actionFilter) {
+	const filePath = auditFilePath(dateStr);
+	let raw;
+	try {
+		raw = fs$1.readFileSync(filePath, "utf8");
+	} catch {
+		return [];
+	}
+	const events$1 = [];
+	for (const line of raw.split("\n")) {
+		const trimmed = line.trim();
+		if (!trimmed) continue;
+		let parsed;
+		try {
+			parsed = JSON.parse(trimmed);
+		} catch {
+			continue;
+		}
+		if (isValidEvent(parsed) && (actionFilter === void 0 || parsed.action === actionFilter)) events$1.push(parsed);
+	}
+	return events$1.reverse();
+}
+const auditAdminRoute = new Hono();
+auditAdminRoute.get("/", (c) => {
+	const dateStr = parseDateParam(c.req.query("date"));
+	const actionFilterRaw = c.req.query("action");
+	const actionFilter = actionFilterRaw && actionFilterRaw.length > 0 ? actionFilterRaw : void 0;
+	const limit = Math.max(1, Math.min(500, parseIntParam(c.req.query("limit"), 100)));
+	const offset = Math.max(0, parseIntParam(c.req.query("offset"), 0));
+	const events$1 = readAuditEvents(dateStr, actionFilter);
+	const total = events$1.length;
+	const page = events$1.slice(offset, offset + limit);
+	const hasMore = offset + limit < total;
+	const availableActions = [...new Set(events$1.map((e) => e.action))].sort();
+	const accept = c.req.header("accept") ?? "";
+	if (accept.includes("application/json") && !accept.includes("text/html")) return c.json({
+		events: page,
+		total,
+		has_more: hasMore
+	});
+	const session = c.get("session");
+	return c.html(/* @__PURE__ */ jsx(AuditPage, {
+		csrfToken: session.csrf_token,
+		date: dateStr,
+		actionFilter: actionFilter ?? "",
+		events: page,
+		total,
+		limit,
+		offset,
+		hasMore,
+		availableActions
+	}), 200, ADMIN_SECURITY_HEADERS);
+});
 
 //#endregion
 //#region src/admin/index.tsx
@@ -5548,6 +5548,15 @@ usageApp.get("/export.csv", (c) => {
 });
 
 //#endregion
+//#region src/lib/gemini-api.ts
+function isGeminiModelRoute(path$1) {
+	return path$1.startsWith("/v1beta/models/");
+}
+function redactGeminiQuery(url) {
+	return url.replaceAll(/(\/v1beta\/models\/[^?\s]+)\?\S*/g, "$1?[REDACTED]");
+}
+
+//#endregion
 //#region src/lib/rate-limit.ts
 const keyBuckets = /* @__PURE__ */ new Map();
 /**
@@ -5660,14 +5669,16 @@ function rejectJson(c, message) {
 	} }, 401, AUTH_401_HEADERS);
 }
 const authMiddleware = async (c, next) => {
+	const geminiKey = isGeminiModelRoute(c.req.path) ? c.req.header("x-goog-api-key") : void 0;
 	c.req.raw.headers.delete("x-api-key");
+	c.req.raw.headers.delete("x-goog-api-key");
 	c.req.raw.headers.delete("cookie");
 	if (!getConfig().features.auth) {
 		c.set("key", NO_AUTH_SENTINEL);
 		await next();
 		return;
 	}
-	const authHeader = c.req.header("Authorization");
+	const authHeader = c.req.header("Authorization") ?? geminiKey;
 	if (!authHeader) {
 		auditReject(c);
 		return rejectJson(c, "Missing Authorization header");
@@ -5865,7 +5876,7 @@ const REAL_MESSAGE_ROUTES = new Set([
 	"/v1/responses"
 ]);
 function resolveFinalModel(c, snapshotModel) {
-	if (!REAL_MESSAGE_ROUTES.has(c.req.path)) return snapshotModel;
+	if (!REAL_MESSAGE_ROUTES.has(c.req.path) && !isGeminiModelRoute(c.req.path)) return snapshotModel;
 	if (!/^[A-Z]+ \//.test(snapshotModel)) return snapshotModel;
 	const handlerModel = c.get("client_requested_model");
 	if (typeof handlerModel === "string" && handlerModel.length > 0) return handlerModel;
@@ -6304,7 +6315,7 @@ async function captureRequest(c) {
 	}
 	return {
 		method: raw.method,
-		url: raw.url,
+		url: redactGeminiQuery(raw.url),
 		headers: headersToObj(raw.headers),
 		body
 	};
@@ -6707,8 +6718,8 @@ const calculateToolCallsTokens = (toolCalls, encoder$1, constants) => {
 */
 const calculateContentPartsTokens = (contentParts, encoder$1) => {
 	let tokens = 0;
-	for (const part of contentParts) if (part.type === "image_url") tokens += encoder$1.encode(part.image_url.url).length + 85;
-	else if (part.text) tokens += encoder$1.encode(part.text).length;
+	for (const part$1 of contentParts) if (part$1.type === "image_url") tokens += encoder$1.encode(part$1.image_url.url).length + 85;
+	else if (part$1.text) tokens += encoder$1.encode(part$1.text).length;
 	return tokens;
 };
 /**
@@ -7101,6 +7112,155 @@ embeddingRoutes.post("/", async (c) => {
 });
 
 //#endregion
+//#region src/routes/gemini/translation.ts
+const part = z.strictObject({
+	text: z.string(),
+	thought: z.boolean().optional(),
+	thoughtSignature: z.string().optional()
+});
+const content = z.object({
+	role: z.enum(["user", "model"]).optional(),
+	parts: z.array(part).min(1)
+});
+const geminiTextRequest = z.object({
+	contents: z.array(content).min(1),
+	systemInstruction: content.optional(),
+	generationConfig: z.object({
+		maxOutputTokens: z.number().int().positive().optional(),
+		temperature: z.number().optional(),
+		topP: z.number().optional(),
+		stopSequences: z.array(z.string()).optional(),
+		candidateCount: z.literal(1).optional(),
+		responseMimeType: z.literal("text/plain").optional()
+	}).optional(),
+	toolConfig: z.object({ functionCallingConfig: z.object({ mode: z.enum([
+		"AUTO",
+		"NONE",
+		"MODE_UNSPECIFIED"
+	]).optional() }).optional() }).optional(),
+	cachedContent: z.never().optional()
+});
+function visibleText(value) {
+	return value.parts.filter((p) => !p.thought).map((p) => p.text).join("\n");
+}
+function toChatPayload(model, input) {
+	const messages = input.contents.map((item) => ({
+		role: item.role === "model" ? "assistant" : "user",
+		content: visibleText(item)
+	}));
+	if (input.systemInstruction) messages.unshift({
+		role: "system",
+		content: visibleText(input.systemInstruction)
+	});
+	const config = input.generationConfig;
+	return {
+		model,
+		messages,
+		max_completion_tokens: config?.maxOutputTokens,
+		temperature: config?.temperature,
+		top_p: config?.topP,
+		stop: config?.stopSequences
+	};
+}
+const finishReasons = {
+	stop: "STOP",
+	length: "MAX_TOKENS",
+	content_filter: "SAFETY"
+};
+function toGeminiResponse(response) {
+	const choice = response.choices.at(0);
+	if (!choice) return void 0;
+	const finishReason = finishReasons[choice.finish_reason];
+	if (!finishReason) return void 0;
+	const usage = readCopilotUsage(response);
+	return {
+		candidates: [{
+			index: 0,
+			content: {
+				role: "model",
+				parts: typeof choice.message.content === "string" ? [{ text: choice.message.content }] : []
+			},
+			finishReason
+		}],
+		modelVersion: response.model,
+		usageMetadata: {
+			promptTokenCount: usage.prompt_tokens,
+			candidatesTokenCount: usage.completion_tokens,
+			totalTokenCount: usage.total_tokens,
+			cachedContentTokenCount: usage.cache_read_tokens
+		}
+	};
+}
+
+//#endregion
+//#region src/routes/gemini/route.ts
+const geminiRoutes = new Hono();
+const errorNames = {
+	400: "INVALID_ARGUMENT",
+	401: "UNAUTHENTICATED",
+	403: "PERMISSION_DENIED",
+	404: "NOT_FOUND",
+	429: "RESOURCE_EXHAUSTED",
+	500: "INTERNAL",
+	502: "UNAVAILABLE",
+	503: "UNAVAILABLE"
+};
+function errorResponse(c, code, message) {
+	return c.json({ error: {
+		code,
+		status: errorNames[code] ?? "UNKNOWN",
+		message
+	} }, code);
+}
+function resolveGeminiAlias(c, alias) {
+	const { models } = getConfig();
+	const entry = Object.hasOwn(models, alias) ? models[alias] : void 0;
+	if (!entry?.enabled || !/^gemini(?:-|$)/i.test(entry.upstream)) return errorResponse(c, 404, "Configure an enabled Gemini model alias for this endpoint");
+	if (!isModelAllowed(c.get("key").allowed_models, alias)) return errorResponse(c, 403, "This API key is not allowed to use the requested model");
+	if (getModelMode(entry.upstream) !== "chat") return errorResponse(c, 400, "The selected model does not support upstream Chat Completions");
+	c.set("client_requested_model", alias);
+	c.set("effective_model", alias);
+	c.set("upstream_model", entry.upstream);
+	return entry.upstream;
+}
+async function generate(c, model, stream) {
+	const raw = await c.req.json().catch(() => void 0);
+	const input = geminiTextRequest.safeParse(raw);
+	if (!input.success) return errorResponse(c, 400, "Expected Gemini text contents; tool execution and non-text parts are not supported");
+	await checkRateLimit(state);
+	if (state.manualApprove) await awaitApproval();
+	const response = await createChatCompletions(toChatPayload(model, input.data), c.get("trace_capture_upstream"));
+	if (Symbol.asyncIterator in response) return errorResponse(c, 502, "Expected a buffered Copilot completion");
+	c.set("usage", readCopilotUsage(response));
+	const body = toGeminiResponse(response);
+	if (!body) return errorResponse(c, 502, "Copilot returned no compatible candidate");
+	if (!stream) return c.json(body);
+	return c.body(`data: ${JSON.stringify(body)}\n\n`, 200, {
+		"content-type": "text/event-stream; charset=utf-8",
+		"cache-control": "no-cache"
+	});
+}
+async function handleGeminiError(c, error) {
+	if (error instanceof HTTPError) {
+		const message = (await error.response.json().catch(() => void 0))?.error?.message;
+		return errorResponse(c, error.response.status, typeof message === "string" ? message : error.message);
+	}
+	consola.error("Gemini text request failed:", error);
+	return errorResponse(c, 500, "Gemini text request failed");
+}
+geminiRoutes.post("/:operation", async (c) => {
+	const match = /^([\w.-]+):(streamGenerateContent|generateContent)$/.exec(c.req.param("operation"));
+	if (!match) return errorResponse(c, 404, "Unsupported Gemini model operation");
+	const model = resolveGeminiAlias(c, match[1]);
+	if (typeof model !== "string") return model;
+	try {
+		return await generate(c, model, match[2] === "streamGenerateContent");
+	} catch (error) {
+		return await handleGeminiError(c, error);
+	}
+});
+
+//#endregion
 //#region src/routes/messages/utils.ts
 function mapOpenAIStopReasonToAnthropic(finishReason) {
 	if (finishReason === null) return null;
@@ -7205,12 +7365,12 @@ function handleAssistantMessage(message) {
 		content: mapContent(message.content)
 	}];
 }
-function mapContent(content) {
-	if (typeof content === "string") return content;
-	if (!Array.isArray(content)) return null;
-	if (!content.some((block) => block.type === "image")) return content.filter((block) => block.type === "text" || block.type === "thinking").map((block) => block.type === "text" ? block.text : block.thinking).join("\n\n");
+function mapContent(content$1) {
+	if (typeof content$1 === "string") return content$1;
+	if (!Array.isArray(content$1)) return null;
+	if (!content$1.some((block) => block.type === "image")) return content$1.filter((block) => block.type === "text" || block.type === "thinking").map((block) => block.type === "text" ? block.text : block.thinking).join("\n\n");
 	const contentParts = [];
-	for (const block of content) switch (block.type) {
+	for (const block of content$1) switch (block.type) {
 		case "text":
 			contentParts.push({
 				type: "text",
@@ -7303,9 +7463,9 @@ function getAnthropicTextBlocks(messageContent) {
 		type: "text",
 		text: messageContent
 	}];
-	if (Array.isArray(messageContent)) return messageContent.filter((part) => part.type === "text").map((part) => ({
+	if (Array.isArray(messageContent)) return messageContent.filter((part$1) => part$1.type === "text").map((part$1) => ({
 		type: "text",
-		text: part.text
+		text: part$1.text
 	}));
 	return [];
 }
@@ -7964,7 +8124,7 @@ function inputHasImages(payload) {
 	return payload.input.some((item) => {
 		if (item.type !== "message") return false;
 		if (typeof item.content === "string") return false;
-		return item.content.some((part) => part.type === "input_image");
+		return item.content.some((part$1) => part$1.type === "input_image");
 	});
 }
 /**
@@ -9393,7 +9553,7 @@ usageRoute.get("/", async (c) => {
 //#endregion
 //#region src/server.ts
 const server = new Hono();
-server.use(logger());
+server.use(logger((message) => console.log(redactGeminiQuery(message))));
 server.use(cors());
 server.get("/", (c) => c.text("Server running"));
 server.get("/healthz", (c) => c.json({ status: "ok" }));
@@ -9455,17 +9615,17 @@ server.get("/admin/assets/*", (c) => {
 	const reqPath = c.req.path.replace("/admin/assets/", "");
 	const filePath = path.join(assetsDir, reqPath);
 	if (!filePath.startsWith(assetsDir)) return c.text("Not Found", 404);
-	let content;
+	let content$1;
 	let contentType;
 	try {
-		content = fs$1.readFileSync(filePath, "utf8");
+		content$1 = fs$1.readFileSync(filePath, "utf8");
 	} catch {
 		return c.text("Not Found", 404);
 	}
 	if (filePath.endsWith(".css")) contentType = "text/css; charset=utf-8";
 	else if (filePath.endsWith(".js")) contentType = "application/javascript; charset=utf-8";
 	else contentType = "text/plain; charset=utf-8";
-	return c.text(content, 200, { "Content-Type": contentType });
+	return c.text(content$1, 200, { "Content-Type": contentType });
 });
 server.route("/admin/login", loginApp);
 server.use("*", (c, next) => {
@@ -9516,6 +9676,7 @@ server.route("/v1/chat/completions", completionRoutes);
 server.route("/v1/models", modelRoutes);
 server.route("/v1/embeddings", embeddingRoutes);
 server.route("/v1/messages", messageRoutes);
+server.route("/v1beta/models", geminiRoutes);
 server.route("/responses", route_default);
 server.route("/v1/responses", route_default);
 
