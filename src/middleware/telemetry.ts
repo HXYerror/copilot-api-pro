@@ -16,6 +16,7 @@ import type { Context, MiddlewareHandler } from "hono"
 
 import consola from "consola"
 
+import { isGeminiModelRoute } from "~/lib/gemini-api"
 import { recordEvent } from "~/services/events"
 
 import type { KeyVar } from "./auth"
@@ -236,7 +237,9 @@ function resolveFinalModel(
   // isn't polluted by embeddings, count_tokens, /v1/models, etc. Even if a
   // future non-completion handler starts setting client_requested_model,
   // we ignore it here.
-  if (!REAL_MESSAGE_ROUTES.has(c.req.path)) return snapshotModel
+  if (!REAL_MESSAGE_ROUTES.has(c.req.path) && !isGeminiModelRoute(c.req.path)) {
+    return snapshotModel
+  }
 
   // ctx.clientModel comes from the body snapshot — it can fall back to
   // "<METHOD> <path>" when the model field wasn't found in the first 16KB.

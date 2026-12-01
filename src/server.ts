@@ -6,8 +6,8 @@ import { logger } from "hono/logger"
 import fs from "node:fs"
 import path from "node:path"
 
-import { auditAdminRoute } from "./admin/audit/route"
 import { apiApp } from "./admin/api/route"
+import { auditAdminRoute } from "./admin/audit/route"
 import { indexApp } from "./admin/index"
 import { keysApp } from "./admin/keys/route"
 import { loginApp } from "./admin/login"
@@ -20,12 +20,14 @@ import { settingsApp } from "./admin/settings/route"
 import { tracesApp } from "./admin/traces/route"
 import { usageApp } from "./admin/usage/route"
 import { getDb } from "./lib/db"
+import { redactGeminiQuery } from "./lib/gemini-api"
 import { state } from "./lib/state"
 import { authMiddleware } from "./middleware/auth"
 import { telemetryMiddleware } from "./middleware/telemetry"
 import { traceMiddleware } from "./middleware/trace"
 import { completionRoutes } from "./routes/chat-completions/route"
 import { embeddingRoutes } from "./routes/embeddings/route"
+import { geminiRoutes } from "./routes/gemini/route"
 import { messageRoutes } from "./routes/messages/route"
 import { modelRoutes } from "./routes/models/route"
 import responses from "./routes/responses/route"
@@ -34,7 +36,7 @@ import { usageRoute } from "./routes/usage/route"
 
 export const server = new Hono()
 
-server.use(logger())
+server.use(logger((message) => console.log(redactGeminiQuery(message))))
 server.use(cors())
 
 // ---------------------------------------------------------------------------
@@ -325,6 +327,9 @@ server.route("/v1/embeddings", embeddingRoutes)
 
 // Anthropic compatible endpoints
 server.route("/v1/messages", messageRoutes)
+
+// Gemini native text compatibility (e.g. Antigravity CLI).
+server.route("/v1beta/models", geminiRoutes)
 
 // OpenAI Responses API
 server.route("/responses", responses)
