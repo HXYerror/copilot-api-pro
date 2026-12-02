@@ -52,6 +52,7 @@ import { isDebugActive } from "~/services/keys"
 import { writeTrace, type TraceLeg } from "~/services/trace-writer"
 
 import type { KeyVar } from "./auth"
+import type { TelemetryVar } from "./telemetry"
 
 const MAX_BODY_BYTES = 256 * 1024 // 256 KB per leg
 
@@ -419,7 +420,8 @@ export const traceMiddleware: MiddlewareHandler<{ Variables: KeyVar }> = async (
     // Every path buffers bodies up to MAX_BODY_BYTES regardless — the
     // decision is what we WRITE, not what we CAPTURE. Success paths pay
     // the buffering cost but bodies get discarded here.
-    const isError = threw || c.res.status >= 400
+    const streamFailure = (c.var as TelemetryVar).stream_failure
+    const isError = threw || c.res.status >= 400 || streamFailure !== undefined
     const effectiveLevel: CaptureLevel =
       level === "full" || isError ? "full" : "headers"
 
@@ -449,7 +451,10 @@ export const traceMiddleware: MiddlewareHandler<{ Variables: KeyVar }> = async (
             effectiveLevel === "full" ? bodyOrTruncated(resState) : undefined,
         },
         latency_ms: Date.now() - start,
-        meta: traceMeta,
+        meta:
+          streamFailure ?
+            { ...traceMeta, stream_failure: streamFailure }
+          : traceMeta,
       })
     } catch (err) {
       consola.error(`[trace] writeTrace failed (continuing): ${String(err)}`)

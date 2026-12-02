@@ -997,6 +997,7 @@ describe("trace middleware — end-to-end", () => {
         const reader = response.body?.getReader()
         if (!reader) throw new Error("Missing Gemini response stream")
         expect((await reader.read()).done).toBe(false)
+        expect((await reader.read()).done).toBe(false)
         await reader.cancel()
         expect(upstreamSignal?.aborted).toBe(true)
       } else {
@@ -1023,6 +1024,18 @@ describe("trace middleware — end-to-end", () => {
         chunk + (outcome === "completed" ? end : ""),
       )
       expect(trace.meta.gemini_stream.outcome).toBe(outcome)
+      const event = getDb()
+        .query<
+          { status: number; error: string | null },
+          [string]
+        >("SELECT status, error FROM events WHERE key_id = ? ORDER BY id DESC LIMIT 1")
+        .get(row.id)
+      const expectedEvents = {
+        completed: { status: 200, error: null },
+        downstream_cancelled: { status: 499, error: "client_aborted" },
+        stream_error: { status: 502, error: "upstream_stream_error" },
+      }
+      expect(event).toEqual(expectedEvents[outcome])
       expect(
         trace.meta.gemini_stream.upstream_first_event_ms,
       ).toBeGreaterThanOrEqual(0)
