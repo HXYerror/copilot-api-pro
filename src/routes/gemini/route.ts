@@ -220,7 +220,7 @@ function generateStream(
     outcome?: "completed" | "downstream_cancelled" | "stream_error"
   } = {}
   c.set("trace_meta", { ...c.get("trace_meta"), gemini_stream: progress })
-  return streamSSE(c, async (output) => {
+  c.res = streamSSE(c, async (output) => {
     // Use a separate timer for the header phase so it cannot kill a
     // healthy stream that keeps producing events after two minutes.
     const deadline = new AbortController()
@@ -290,6 +290,12 @@ function generateStream(
       }
     })
   })
+  // The upstream wait happens after committing the response. Intermediaries
+  // must forward the short opening comment instead of coalescing it with
+  // the first model event (which can arrive after the client's deadline).
+  c.header("X-Accel-Buffering", "no")
+  c.header("Cache-Control", "no-cache, no-transform")
+  return c.res
 }
 
 async function handleGeminiError(c: GeminiContext, error: unknown) {
