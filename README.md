@@ -136,16 +136,23 @@ The Docker image includes:
 
 ## Antigravity CLI (Gemini)
 
-In the proxy's Models settings, add an enabled alias named `gemini-4-carbon`
-pointing to the upstream `gemini-4-carbon` model, if it is available for your
-Copilot account. Use a proxy API key scoped to that alias.
+In the proxy's Models settings, configure enabled Gemini aliases that are
+available to your Copilot account, and issue a proxy key scoped to those
+aliases. For AGY CLI 1.5.20, use the gateway settings with the **server root**
+(no `/v1`) and leave the wire protocol unset:
 
 ```sh
-export GOOGLE_GEMINI_BASE_URL=http://127.0.0.1:4141
-# Set GEMINI_API_KEY to your copilot-api-pro key (not a Google or GitHub key).
-agy --settings '{"modelProvider":"gemini"}' --model gemini-4-carbon \
-  --mode plan --print "Reply with AGY_PROXY_OK only. Do not call tools."
+unset AGY_LLM_GATEWAY_WIRE_PROTOCOL GOOGLE_GEMINI_BASE_URL GEMINI_API_KEY
+export AGY_LLM_GATEWAY_URL=http://127.0.0.1:4141
+# Set AGY_LLM_GATEWAY_API_KEY to your copilot-api-pro key.
+agy models
+agy --model gemini-4-carbon
 ```
+
+AGY reads selectable Gemini aliases from `GET /v1beta/models` and uses
+the Gemini wire protocol for those models, including after switching models
+in a session. The separate `GOOGLE_GEMINI_BASE_URL` provider override uses
+AGY's built-in model picker rather than discovering the proxy catalogue.
 
 The proxy serves Gemini's `generateContent` JSON and incremental
 `streamGenerateContent` SSE endpoints under `/v1beta/models/`. Text history,

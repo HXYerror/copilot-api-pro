@@ -7,7 +7,7 @@ import type { KeyRow } from "~/services/keys"
 
 import { getConfig } from "~/lib/config-store"
 import { HTTPError } from "~/lib/error"
-import { isGeminiModelRoute } from "~/lib/gemini-api"
+import { acceptsGeminiKey } from "~/lib/gemini-api"
 import { checkKeyRateLimit } from "~/lib/rate-limit"
 import { audit } from "~/services/audit"
 import { findKeyByHash } from "~/services/keys"
@@ -195,7 +195,7 @@ export const authMiddleware: MiddlewareHandler<{ Variables: KeyVar }> = async (
   // copilotHeaders() always builds its own Headers from state.copilotToken so
   // the client's Authorization is never forwarded upstream regardless.
   const geminiKey =
-    isGeminiModelRoute(c.req.path) ? c.req.header("x-goog-api-key") : undefined
+    acceptsGeminiKey(c.req.path) ? c.req.header("x-goog-api-key") : undefined
   c.req.raw.headers.delete("x-api-key")
   c.req.raw.headers.delete("x-goog-api-key")
   c.req.raw.headers.delete("cookie")

@@ -89,6 +89,42 @@ function resolveGeminiAlias(c: GeminiContext, alias: string) {
   return entry.upstream
 }
 
+geminiRoutes.get("/", (c) => {
+  const allowed = c.get("key").allowed_models
+  const catalog = state.models?.data
+  const byId = new Map(catalog?.map((model) => [model.id, model]))
+  const models = Object.entries(getConfig().models).flatMap(
+    ([alias, entry]) => {
+      if (
+        !entry.enabled
+        || !/^[\w.-]+$/.test(alias)
+        || !/^gemini(?:-|$)/i.test(entry.upstream)
+        || !isModelAllowed(allowed, alias)
+        || getModelMode(entry.upstream) !== "chat"
+      )
+        return []
+      const upstream = byId.get(entry.upstream)
+      if (catalog && !upstream) return []
+      const limits = upstream?.capabilities.limits
+      return [
+        {
+          name: `models/${alias}`,
+          baseModelId: alias,
+          displayName: alias,
+          version: upstream?.version,
+          inputTokenLimit: limits?.max_prompt_tokens,
+          outputTokenLimit: limits?.max_output_tokens,
+          supportedGenerationMethods: [
+            "generateContent",
+            "streamGenerateContent",
+          ],
+        },
+      ]
+    },
+  )
+  return c.json({ models })
+})
+
 async function generate(c: GeminiContext, model: string, stream: boolean) {
   const raw: unknown = await c.req.json().catch(() => undefined)
   const input = geminiRequest.safeParse(raw)
