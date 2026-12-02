@@ -47,6 +47,7 @@ const { enforceSizeCap, purgeOldTraces, startTraceRetention, sweepTracesOnce } =
 const { loadConfig, saveConfig } = await import("../src/lib/config-store")
 const { server } = await import("../src/server")
 const { createKey, setDebugEnabled } = await import("../src/services/keys")
+const { createSession } = await import("../src/admin/session")
 const { initDb, closeDb, getDb, resetDb } = await import("../src/lib/db")
 const { _resetNoAuthWarned_TEST_ONLY } = await import("../src/middleware/auth")
 import type { Config } from "../src/lib/config-store"
@@ -497,9 +498,74 @@ describe("trace-broadcaster", () => {
 // ---------------------------------------------------------------------------
 
 describe("/admin/traces/:date.jsonl — path traversal", () => {
+  let adminCookie: string
   beforeAll(() => {
     _resetNoAuthWarned_TEST_ONLY()
     initDb(path.join(sharedTracesDir, "test.db"), MIGRATIONS_DIR)
+    const admin = createKey({ tier: "admin" })
+    adminCookie = `sid=${createSession(admin.row.id).id}`
+  })
+
+  test("downloads from a symlinked trace directory without allowing a file to escape", async () => {
+    const target = fs.mkdtempSync(path.join(sharedTracesDir, "download-"))
+    const alias = path.join(sharedTracesDir, "alias-download")
+    const body = '{"trace_id":"download-test"}\n'
+    fs.writeFileSync(path.join(target, "traces-2099-01-02.jsonl"), body)
+    const outside = path.join(sharedTracesDir, "outside.jsonl")
+    fs.writeFileSync(outside, "not a trace")
+    fs.symlinkSync(outside, path.join(target, "traces-2099-01-03.jsonl"))
+    fs.symlinkSync(target, alias, "dir")
+    const previous = currentTracesDir
+    currentTracesDir = alias
+    try {
+      const headers = { cookie: adminCookie }
+      const res = await server.request("/admin/traces/2099-01-02.jsonl", {
+        headers,
+      })
+      expect(res.status).toBe(200)
+      expect(res.headers.get("content-disposition")).toBe(
+        'attachment; filename="traces-2099-01-02.jsonl"',
+      )
+      expect(await res.text()).toBe(body)
+      const escaped = await server.request("/admin/traces/2099-01-03.jsonl", {
+        headers,
+      })
+      expect(escaped.status).toBe(400)
+    } finally {
+      // The Bun tests in this suite run serially.
+      // eslint-disable-next-line require-atomic-updates
+      currentTracesDir = previous
+    }
+  })
+
+  test("downloads the nearest trace as JSON for a specific event", async () => {
+    const now = new Date(2099, 0, 4, 12).getTime()
+    // The farther trace is stored first; the closer match must win.
+    const fixtures = [
+      makeEvent({ trace_id: "farther", ts: now - 1700 }),
+      makeEvent({ trace_id: "nearest", ts: now - 10 }),
+    ]
+    fs.writeFileSync(
+      traceFilePath("2099-01-04"),
+      fixtures.map((row) => JSON.stringify(row)).join("\n") + "\n",
+    )
+    const event = getDb()
+      .query<
+        { id: number },
+        [number]
+      >("INSERT INTO events (ts, key_id, model, upstream_model, status, latency_ms) VALUES (?, 'k1', 'carbon', 'carbon', 200, 1) RETURNING id")
+      .get(now)
+    const response = await server.request(
+      `/admin/api/logs/${event?.id}/trace?download=1`,
+      {
+        headers: { cookie: adminCookie },
+      },
+    )
+    expect(response.status).toBe(200)
+    expect(response.headers.get("content-disposition")).toBe(
+      `attachment; filename="trace-${event?.id}.json"`,
+    )
+    expect(await response.json()).toMatchObject({ trace_id: "nearest" })
   })
 
   afterAll(() => {

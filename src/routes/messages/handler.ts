@@ -7,7 +7,13 @@ import type { TelemetryVar } from "~/middleware/telemetry"
 
 import { awaitApproval } from "~/lib/approval"
 import { getConfig } from "~/lib/config-store"
-import { readCopilotUsage } from "~/lib/copilot-usage"
+import {
+  collectAnthropicUsage,
+  mergeUsageSnapshot,
+  readChatChunkUsage,
+  readCopilotUsage,
+  readResponsesEventUsage,
+} from "~/lib/copilot-usage"
 import { applyDefaultModelRewrite, isAppliedError } from "~/lib/default-model"
 import { forwardError } from "~/lib/error"
 import { getModelMode } from "~/lib/model-routing"
@@ -41,10 +47,7 @@ import {
   translateResponsesEventToAnthropic,
 } from "./responses-stream-translation"
 import { translateResponsesToAnthropic } from "./responses-to-anthropic"
-import {
-  stashAnthropicUsage,
-  translateChunkToAnthropicEvents,
-} from "./stream-translation"
+import { translateChunkToAnthropicEvents } from "./stream-translation"
 
 export async function handleCompletion(
   c: Context<{ Variables: TelemetryVar }>,
@@ -162,10 +165,8 @@ async function handleNative(
       "Native non-streaming response:",
       JSON.stringify(response).slice(0, 400),
     )
-    // Telemetry: read from copilot_usage.token_details when present so we
-    // capture Copilot's own token counts (input / output / cache_read /
-    // cache_write), falling back to native Anthropic usage when not.
-    c.set("usage", readCopilotUsage(response))
+    // Anthropic's native input count excludes the cache buckets.
+    c.set("usage", readCopilotUsage(response, "anthropic"))
     return c.json(response)
   }
 
@@ -177,8 +178,7 @@ async function handleNative(
       // Anthropic streaming telemetry state — input_tokens from message_start,
       // latest output_tokens from message_delta. We update c.var.usage on every
       // event so the middleware's finally sees the freshest values.
-      let inputTokens: number | undefined
-      let outputTokens: number | undefined
+      const usageSnapshot: Record<string, unknown> = {}
 
       try {
         await withKeepalive(stream, async (touch) => {
@@ -206,10 +206,8 @@ async function handleNative(
                 rawEvent.data,
               ) as AnthropicStreamEventData
               consola.debug("Native SSE event:", parsed.type)
-              ;[inputTokens, outputTokens] = stashAnthropicUsage(c, parsed, [
-                inputTokens,
-                outputTokens,
-              ])
+              const usage = collectAnthropicUsage(parsed, usageSnapshot)
+              c.set("usage", mergeUsageSnapshot(c.get("usage"), usage))
             } catch {
               consola.warn(
                 "Could not parse native SSE chunk for logging:",
@@ -349,9 +347,7 @@ async function handleAnthropicViaResponses(
 
   const sanitised = sanitiseResponsesOutput(typedResponse)
   const anthropicResponse = translateResponsesToAnthropic(sanitised)
-  // Telemetry: read from copilot_usage on the original upstream response so
-  // we capture Copilot's own token counts (the translated anthropic shape
-  // doesn't include copilot_usage).
+  // Capture before the wire translation drops provider billing metadata.
   c.set("usage", readCopilotUsage(typedResponse))
 
   consola.debug(
@@ -460,12 +456,9 @@ async function handleTranslated(
             // Telemetry: read copilot_usage off the OpenAI chunk before we
             // translate it into Anthropic events (which drops the field). The
             // helper handles both copilot_usage and native usage shapes.
-            const u = readCopilotUsage(chunk)
-            if (
-              u.prompt_tokens !== undefined
-              || u.completion_tokens !== undefined
-            ) {
-              c.set("usage", u)
+            const u = readChatChunkUsage(chunk)
+            if (Object.keys(u).length > 0) {
+              c.set("usage", mergeUsageSnapshot(c.get("usage"), u))
             }
             const events = translateChunkToAnthropicEvents(chunk, streamState)
 
@@ -580,8 +573,6 @@ function streamResponsesAsAnthropic(
       c,
       async (stream) => {
         const streamState = makeResponsesStreamState()
-        let inputTokens: number | undefined
-        let outputTokens: number | undefined
 
         try {
           await withKeepalive(stream, async (touch) => {
@@ -604,6 +595,10 @@ function streamResponsesAsAnthropic(
               }
 
               consola.debug("Responses SSE event:", eventType)
+              const usage = readResponsesEventUsage(parsedData, eventType)
+              if (Object.keys(usage).length > 0) {
+                c.set("usage", mergeUsageSnapshot(c.get("usage"), usage))
+              }
 
               const anthropicEvents = translateResponsesEventToAnthropic(
                 eventType,
@@ -616,10 +611,6 @@ function streamResponsesAsAnthropic(
                   "Translated Responses→Anthropic event:",
                   event.type,
                 )
-                ;[inputTokens, outputTokens] = stashAnthropicUsage(c, event, [
-                  inputTokens,
-                  outputTokens,
-                ])
                 await stream.writeSSE({
                   event: event.type,
                   data: JSON.stringify(event),

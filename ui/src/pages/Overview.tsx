@@ -1,3 +1,4 @@
+import { useQuery } from "@tanstack/react-query"
 import {
   AreaChart,
   BadgeDelta,
@@ -12,10 +13,11 @@ import {
   Text,
   Title,
 } from "@tremor/react"
-import { useQuery } from "@tanstack/react-query"
+
+import type { OverviewResponse } from "~/api/types"
 
 import { api } from "~/api/client"
-import type { OverviewResponse } from "~/api/types"
+import { formatCredits } from "~/lib/credits"
 
 const NUM_FMT = new Intl.NumberFormat("en", { notation: "compact" })
 
@@ -41,9 +43,7 @@ function fmtRelative(ts: number): string {
  * (one column per model). We cap distinct models to 6 — anything beyond
  * lumps into "other" so the legend stays readable.
  */
-function buildSeriesChart(
-  points: OverviewResponse["series_requests_24h"],
-): {
+function buildSeriesChart(points: OverviewResponse["series_requests_24h"]): {
   data: Array<Record<string, number | string>>
   categories: Array<string>
 } {
@@ -108,7 +108,7 @@ export function Overview() {
   if (error) {
     return (
       <div className="rounded-tremor-small border border-rose-300 bg-rose-50 p-4 text-rose-700">
-        Failed to load overview: {(error as Error).message}
+        Failed to load overview: {error.message}
       </div>
     )
   }
@@ -164,7 +164,7 @@ export function Overview() {
       <Grid numItemsSm={2} numItemsLg={6} className="gap-4">
         <KpiCard label="Requests 24h" value={fmt(kpis.total_requests_24h)} />
         <KpiCard
-          label="Prompt tokens 24h"
+          label="Input tokens 24h"
           value={fmt(kpis.total_prompt_tokens_24h)}
           accent="cyan"
         />
@@ -172,6 +172,10 @@ export function Overview() {
           label="Completion tokens 24h"
           value={fmt(kpis.total_completion_tokens_24h)}
           accent="indigo"
+        />
+        <KpiCard
+          label="Reported AI Credits 24h"
+          value={formatCredits(kpis.reported_nano_aiu_24h)}
         />
         <KpiCard
           label="Error rate 24h"
@@ -182,7 +186,9 @@ export function Overview() {
         />
         <KpiCard
           label="p95 latency 24h"
-          value={kpis.p95_latency_ms_24h ? `${kpis.p95_latency_ms_24h} ms` : "—"}
+          value={
+            kpis.p95_latency_ms_24h ? `${kpis.p95_latency_ms_24h} ms` : "—"
+          }
           accent="violet"
         />
         <KpiCard

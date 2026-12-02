@@ -154,8 +154,13 @@ tracesApp.get("/:filename", (c) => {
   // point outside the traces dir (e.g., -> /etc/passwd). The lexical check
   // above doesn't follow symlinks; resolve and re-check.
   let resolved: string
+  let resolvedBase: string
   try {
+    // macOS /tmp (and some deployed data directories) is itself a symlink.
+    // Compare canonical paths on both sides, not canonical file vs. alias.
+    resolvedBase = fs.realpathSync.native(base)
     resolved = fs.realpathSync.native(fullPath)
+    if (!fs.statSync(resolved).isFile()) return c.text("Not Found", 404)
   } catch (err) {
     const code = (err as NodeJS.ErrnoException).code
     if (code === "ENOENT") return c.text("Not Found", 404)
@@ -164,7 +169,7 @@ tracesApp.get("/:filename", (c) => {
     )
     return c.text("Bad Request", 400)
   }
-  if (!resolved.startsWith(baseWithSep)) {
+  if (path.dirname(resolved) !== resolvedBase) {
     consola.warn(
       `[admin/traces] rejected symlink escape: ${filename} → ${resolved}`,
     )

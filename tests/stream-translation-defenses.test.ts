@@ -7,16 +7,12 @@
 
 import { describe, expect, test } from "bun:test"
 
-import type {
-  AnthropicStreamEventData,
-  AnthropicStreamState,
-} from "../src/routes/messages/anthropic-types"
+import { collectAnthropicUsage } from "~/lib/copilot-usage"
+
+import type { AnthropicStreamState } from "../src/routes/messages/anthropic-types"
 import type { ChatCompletionChunk } from "../src/services/copilot/create-chat-completions"
 
-import {
-  stashAnthropicUsage,
-  translateChunkToAnthropicEvents,
-} from "../src/routes/messages/stream-translation"
+import { translateChunkToAnthropicEvents } from "../src/routes/messages/stream-translation"
 
 function newState(): AnthropicStreamState {
   return {
@@ -109,32 +105,23 @@ describe("translateChunkToAnthropicEvents — defensive paths", () => {
   })
 })
 
-describe("stashAnthropicUsage — defensive paths", () => {
+describe("collectAnthropicUsage — defensive paths", () => {
   test("message_start without usage field does NOT throw", () => {
-    const set: Array<unknown> = []
-    const c = {
-      set: (_: "usage", v: unknown) => set.push(v),
-    }
     const parsed = {
       type: "message_start",
       message: {
         id: "m1",
         // intentionally drop usage to simulate malformed upstream
       },
-    } as unknown as AnthropicStreamEventData
-    expect(() =>
-      stashAnthropicUsage(c, parsed, [undefined, undefined]),
-    ).not.toThrow()
+    }
+    expect(collectAnthropicUsage(parsed, {})).toEqual({})
   })
 
   test("message_delta without usage object does NOT throw", () => {
-    const c = { set: (_: "usage", __: unknown) => undefined }
     const parsed = {
       type: "message_delta",
       delta: {},
-    } as unknown as AnthropicStreamEventData
-    expect(() =>
-      stashAnthropicUsage(c, parsed, [undefined, undefined]),
-    ).not.toThrow()
+    }
+    expect(collectAnthropicUsage(parsed, {})).toEqual({})
   })
 })

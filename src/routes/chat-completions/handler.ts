@@ -8,7 +8,11 @@ import type { TelemetryVar } from "~/middleware/telemetry"
 import { resolveUpstream } from "~/lib/alias"
 import { awaitApproval } from "~/lib/approval"
 import { getConfig } from "~/lib/config-store"
-import { readCopilotUsage } from "~/lib/copilot-usage"
+import {
+  mergeUsageSnapshot,
+  readChatChunkUsage,
+  readCopilotUsage,
+} from "~/lib/copilot-usage"
 import { applyDefaultModelRewrite, isAppliedError } from "~/lib/default-model"
 import { getModelMode } from "~/lib/model-routing"
 import { checkRateLimit } from "~/lib/rate-limit"
@@ -122,8 +126,6 @@ export async function handleCompletion(
 
   if (isNonStreaming(response)) {
     consola.debug("Non-streaming response:", JSON.stringify(response))
-    // Telemetry: prefer copilot_usage.token_details over the native OpenAI
-    // usage shape so events table reflects Copilot's own token counts.
     c.set("usage", readCopilotUsage(response))
     // Egress: return the original client alias rather than the upstream name.
     // Use clientAlias directly (exact round-trip) if an alias was configured;
@@ -189,16 +191,9 @@ function maybeStashUsageFromChunk(
     return
   }
   if (typeof parsed !== "object" || parsed === null) return
-  // Prefer copilot_usage on the chunk (Copilot stamps it on the terminal
-  // chat-completion chunk), fall back to the native OpenAI usage block.
-  const u = readCopilotUsage(parsed)
-  if (
-    u.prompt_tokens !== undefined
-    || u.completion_tokens !== undefined
-    || u.cache_read_tokens !== undefined
-    || u.cache_creation_tokens !== undefined
-  ) {
-    c.set("usage", u)
+  const u = readChatChunkUsage(parsed)
+  if (Object.keys(u).length > 0) {
+    c.set("usage", mergeUsageSnapshot(c.get("usage"), u))
   }
 }
 

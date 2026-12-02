@@ -493,6 +493,65 @@ describe("retention sweep", () => {
 // Telemetry middleware via real /v1/chat/completions calls
 // ---------------------------------------------------------------------------
 
+describe("telemetry middleware: /v1/responses", () => {
+  test("stores Responses terminal SSE usage and nano AIU exactly once", async () => {
+    const { plain } = createKey({ tier: "client" })
+    const final = {
+      type: "response.completed",
+      response: {
+        id: "resp_usage",
+        output: [],
+        usage: {
+          input_tokens: 4818,
+          output_tokens: 128,
+          total_tokens: 4946,
+          input_tokens_details: { cached_tokens: 2765 },
+          output_tokens_details: { reasoning_tokens: 116 },
+        },
+        copilot_usage: {
+          total_nano_aiu: 566250000,
+          token_details: [{ token_type: "input", token_count: 2053 }],
+        },
+      },
+    }
+    const mockFn = () =>
+      Promise.resolve(
+        new Response(
+          `event: response.completed\ndata: ${JSON.stringify(final)}\n\ndata: [DONE]\n\n`,
+          { headers: { "content-type": "text/event-stream" } },
+        ),
+      )
+    const mock = spyOn(globalThis, "fetch").mockImplementation(
+      Object.assign(mockFn, { preconnect: globalThis.fetch.preconnect }),
+    )
+    try {
+      const response = await server.request("/v1/responses", {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${plain}`,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({ model: "gpt-4o", input: "test", stream: true }),
+      })
+      expect(response.status).toBe(200)
+      expect(await response.text()).toContain("response.completed")
+      await waitForEvents(1)
+      expect(countEvents()).toBe(1)
+      expect(lastEvent()).toMatchObject({
+        prompt_tokens: 4818,
+        completion_tokens: 128,
+        total_tokens: 4946,
+        cache_read_tokens: 2765,
+        reasoning_tokens: 116,
+        total_nano_aiu: 566250000,
+        usage_unknown: 0,
+      })
+    } finally {
+      mock.mockRestore()
+    }
+  })
+})
+
 describe("telemetry middleware: /v1/chat/completions", () => {
   test("successful non-streaming POST writes a row with correct fields", async () => {
     const { plain, row: keyRow } = createKey({ tier: "client", label: "tc" })

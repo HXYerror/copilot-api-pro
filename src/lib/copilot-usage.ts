@@ -1,146 +1,200 @@
-/**
- * Pull token counts out of an upstream response, preferring Copilot's
- * `copilot_usage.token_details` array over native Anthropic / OpenAI usage
- * shapes.
- *
- * Why prefer `copilot_usage`:
- *   - It's stamped by Copilot itself on every response (all 3 routes —
- *     /v1/messages, /v1/chat/completions, /v1/responses), so we get a
- *     consistent view regardless of which native API shape the upstream
- *     returned.
- *   - The token_types we've observed in the wild are exactly:
- *       "input" / "output" / "cache_read" / "cache_write"
- *   - It carries cost data (cost_per_batch / total_nano_aiu) we want to
- *     expose later — picking this as the source of truth now avoids a
- *     second migration.
- *
- * Falls back to native `usage` (input_tokens / prompt_tokens / etc.) when
- * the response doesn't include copilot_usage, e.g. mocked responses in
- * tests or non-Copilot proxies.
- */
-
 export interface NormalisedUsage {
+  /** Total input, including cache reads and writes. */
   prompt_tokens?: number
   completion_tokens?: number
   total_tokens?: number
-  /** Copilot cache_read tokens (= prompt-cache hits). */
   cache_read_tokens?: number
-  /** Copilot cache_write tokens (= prompt-cache creations). */
   cache_creation_tokens?: number
-  /**
-   * "How many of the output tokens were spent on internal reasoning".
-   * Only OpenAI's `/responses` route exposes this — under
-   * `usage.output_tokens_details.reasoning_tokens`. Anthropic /v1/messages
-   * does NOT break it out (thinking tokens are folded into output_tokens
-   * with no way to separate them). Best-effort: undefined when upstream
-   * didn't report it.
-   */
+  /** Already included in completion_tokens. */
   reasoning_tokens?: number
+  /** Provider-reported cost; never inferred from token counts. */
+  total_nano_aiu?: number
 }
 
-interface CopilotTokenDetail {
-  token_type?: string
-  token_count?: number
+function object(value: unknown): Record<string, unknown> {
+  return value && typeof value === "object" ?
+      (value as Record<string, unknown>)
+    : {}
 }
 
-interface NativeUsage {
-  input_tokens?: number
-  output_tokens?: number
-  prompt_tokens?: number
-  completion_tokens?: number
-  total_tokens?: number
-  cache_read_input_tokens?: number
-  cache_read_tokens?: number
-  cache_creation_input_tokens?: number
-  cache_creation_tokens?: number
-  /**
-   * Field naming varies by upstream shape:
-   *   - OpenAI /responses:      usage.output_tokens_details.reasoning_tokens
-   *   - Anthropic /v1/messages: usage.output_tokens_details.thinking_tokens
-   * We accept both.
-   */
-  output_tokens_details?: {
-    reasoning_tokens?: number
-    thinking_tokens?: number
-  }
+function count(value: unknown): number | undefined {
+  return (
+      typeof value === "number" && Number.isSafeInteger(value) && value >= 0
+    ) ?
+      value
+    : undefined
 }
 
-/**
- * Read normalised token counts from an upstream response object. Returns
- * an object where every field is optional; callers should `?? undefined`
- * when stashing on `c.var.usage` (telemetry middleware tolerates absent
- * fields and records usage_unknown=1 in that case).
- */
-export function readCopilotUsage(response: unknown): NormalisedUsage {
-  if (!response || typeof response !== "object") return {}
-  const r = response as {
-    copilot_usage?: { token_details?: Array<CopilotTokenDetail> }
-    usage?: NativeUsage
-  }
-  const out: NormalisedUsage = {}
+const fields = ["input", "output", "cache_read", "cache_write"] as const
+type Bucket = (typeof fields)[number]
 
-  // Primary: copilot_usage.token_details
-  const details = r.copilot_usage?.token_details
-  if (Array.isArray(details)) {
-    for (const td of details) {
-      if (typeof td.token_count !== "number") continue
-      switch (td.token_type) {
-        case "input": {
-          out.prompt_tokens = td.token_count
-          break
-        }
-        case "output": {
-          out.completion_tokens = td.token_count
-          break
-        }
-        case "cache_read": {
-          out.cache_read_tokens = td.token_count
-          break
-        }
-        case "cache_write": {
-          out.cache_creation_tokens = td.token_count
-          break
-        }
-        // forward-compat: ignore unknown types here; UI surfaces them via Raw
-      }
-    }
+function billedTokens(details: unknown): Partial<Record<Bucket, number>> {
+  const counts: Partial<Record<Bucket, number>> = {}
+  if (!Array.isArray(details)) return counts
+  for (const raw of details as Array<unknown>) {
+    const item = object(raw)
+    const field = fields.find((name) => name === item.token_type)
+    const tokens = count(item.token_count)
+    if (field && tokens !== undefined)
+      counts[field] = (counts[field] ?? 0) + tokens
   }
+  return counts
+}
 
-  // Fallback: native usage shapes (Anthropic / OpenAI). Only fill fields
-  // copilot_usage didn't already provide, so the primary source wins.
-  const native = r.usage
-  if (native) {
-    out.prompt_tokens =
-      out.prompt_tokens ?? native.input_tokens ?? native.prompt_tokens
-    out.completion_tokens =
-      out.completion_tokens ?? native.output_tokens ?? native.completion_tokens
-    out.total_tokens = out.total_tokens ?? native.total_tokens
-    out.cache_read_tokens =
-      out.cache_read_tokens
-      ?? native.cache_read_input_tokens
-      ?? native.cache_read_tokens
-    out.cache_creation_tokens =
-      out.cache_creation_tokens
-      ?? native.cache_creation_input_tokens
-      ?? native.cache_creation_tokens
-    // Reasoning / thinking tokens hide under output_tokens_details.
-    // OpenAI /responses  → reasoning_tokens
-    // Anthropic /messages → thinking_tokens
-    // Same concept, different field name; accept either.
-    out.reasoning_tokens =
-      out.reasoning_tokens
-      ?? native.output_tokens_details?.reasoning_tokens
-      ?? native.output_tokens_details?.thinking_tokens
-  }
+function knownFields(usage: NormalisedUsage): NormalisedUsage {
+  return Object.fromEntries(
+    Object.entries(usage).filter(([, value]) => value !== undefined),
+  )
+}
 
-  // Best-effort total_tokens when neither field provided it.
+function readInput(
+  native: Record<string, unknown>,
+  buckets: Partial<Record<Bucket, number>>,
+  anthropic: boolean,
+) {
+  const inputDetails = object(
+    native.prompt_tokens_details ?? native.input_tokens_details,
+  )
+  const read =
+    buckets.cache_read
+    ?? count(
+      native.cache_read_input_tokens
+        ?? native.cache_read_tokens
+        ?? inputDetails.cached_tokens,
+    )
+  const write =
+    buckets.cache_write
+    ?? count(
+      native.cache_creation_input_tokens
+        ?? native.cache_creation_tokens
+        ?? inputDetails.cache_creation_input_tokens,
+    )
+  const isAnthropic =
+    anthropic
+    || "cache_read_input_tokens" in native
+    || "cache_creation_input_tokens" in native
+  const nativeInput = count(native.prompt_tokens ?? native.input_tokens)
+  const uncached = isAnthropic ? (nativeInput ?? buckets.input) : buckets.input
+  const input =
+    !isAnthropic && nativeInput !== undefined ?
+      nativeInput
+    : addInputBuckets(uncached, read, write)
+  return { input, read, write }
+}
+
+function addInputBuckets(uncached?: number, read?: number, write?: number) {
+  if (uncached === undefined) return undefined
+  return uncached + (read ?? 0) + (write ?? 0)
+}
+
+/** Separate context totals from Copilot's mutually exclusive billing buckets. */
+export function readCopilotUsage(
+  response: unknown,
+  protocol?: "anthropic",
+): NormalisedUsage {
+  const envelope = object(response)
+  const native = object(envelope.usage)
+  const copilot = object(envelope.copilot_usage)
+  const buckets = billedTokens(copilot.token_details)
+  const { input, read, write } = readInput(
+    native,
+    buckets,
+    protocol === "anthropic" || envelope.type === "message",
+  )
+  const outputDetails = object(
+    native.completion_tokens_details ?? native.output_tokens_details,
+  )
+  const output =
+    count(native.completion_tokens ?? native.output_tokens) ?? buckets.output
+  return knownFields({
+    prompt_tokens: input,
+    completion_tokens: output,
+    total_tokens:
+      count(native.total_tokens)
+      ?? (input !== undefined && output !== undefined ?
+        input + output
+      : undefined),
+    cache_read_tokens: read,
+    cache_creation_tokens: write,
+    reasoning_tokens: count(
+      native.reasoning_tokens
+        ?? outputDetails.reasoning_tokens
+        ?? outputDetails.thinking_tokens,
+    ),
+    total_nano_aiu: count(copilot.total_nano_aiu),
+  })
+}
+
+/** SSE usage is a snapshot, not an increment. A partial event must not erase known fields. */
+export function mergeUsageSnapshot(
+  previous: NormalisedUsage | undefined,
+  next: NormalisedUsage,
+): NormalisedUsage {
+  const merged = { ...previous, ...next }
   if (
-    out.total_tokens === undefined
-    && out.prompt_tokens !== undefined
-    && out.completion_tokens !== undefined
+    next.total_tokens === undefined
+    && (next.prompt_tokens !== undefined
+      || next.completion_tokens !== undefined)
+    && merged.prompt_tokens !== undefined
+    && merged.completion_tokens !== undefined
   ) {
-    out.total_tokens = out.prompt_tokens + out.completion_tokens
+    merged.total_tokens = merged.prompt_tokens + merged.completion_tokens
   }
+  return merged
+}
 
-  return out
+export function readChatChunkUsage(event: unknown): NormalisedUsage {
+  const usage = readCopilotUsage(event)
+  const choices = object(event).choices
+  // Carbon can emit an all-zero placeholder on a content chunk.
+  if (
+    Array.isArray(choices)
+    && choices.length > 0
+    && Object.values(usage).every((value) => value === 0)
+  )
+    return {}
+  return usage
+}
+
+/** Anthropic reports cumulative input/cache counters across start and delta. */
+export function collectAnthropicUsage(
+  event: unknown,
+  snapshot: Record<string, unknown>,
+): NormalisedUsage {
+  const data = object(event)
+  const message = object(data.message)
+  const usage = object(message.usage ?? data.usage)
+  const billing = object(message.copilot_usage ?? data.copilot_usage)
+  Object.assign(snapshot, usage)
+  // Later message_stop/ping events carry no usage and must not overwrite
+  // a complete billing snapshot with an earlier partial native count.
+  if (Object.keys(usage).length === 0 && Object.keys(billing).length === 0)
+    return {}
+  return readCopilotUsage(
+    { usage: snapshot, copilot_usage: billing },
+    "anthropic",
+  )
+}
+
+/** Responses usage is nested in terminal SSE events, with billing possibly on the envelope. */
+export function readResponsesEventUsage(
+  event: unknown,
+  eventType?: string,
+): NormalisedUsage {
+  const data = object(event)
+  const type = eventType || data.type
+  if (
+    type !== "response.completed"
+    && type !== "response.incomplete"
+    && type !== "response.failed"
+  )
+    return {}
+  const response = object(data.response)
+  return readCopilotUsage({
+    usage: response.usage ?? data.usage,
+    copilot_usage: {
+      ...object(data.copilot_usage),
+      ...object(response.copilot_usage),
+    },
+  })
 }

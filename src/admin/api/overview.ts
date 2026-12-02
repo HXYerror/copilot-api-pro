@@ -24,6 +24,8 @@ import { getDb } from "~/lib/db"
 import { state } from "~/lib/state"
 import { countActiveDebugKeys } from "~/services/keys"
 
+import type { SessionVar } from "../session-middleware"
+
 import {
   p95LatencyPerHour,
   requestsPerMinute,
@@ -32,14 +34,13 @@ import {
   type UsageFilter,
 } from "../usage/queries"
 
-import type { SessionVar } from "../session-middleware"
-
 const DAY_MS = 24 * 60 * 60 * 1000
 
 interface AggregateRow {
   total_requests: number
   total_prompt: number | null
   total_completion: number | null
+  total_nano_aiu: number | null
   errors: number
 }
 
@@ -80,6 +81,7 @@ overviewRoute.get("/", (c) => {
          COUNT(*)                                        AS total_requests,
          SUM(prompt_tokens)                              AS total_prompt,
          SUM(completion_tokens)                          AS total_completion,
+         SUM(total_nano_aiu)                              AS total_nano_aiu,
          SUM(CASE WHEN status >= 400 THEN 1 ELSE 0 END)  AS errors
        FROM events
        WHERE ts >= ?`,
@@ -94,9 +96,7 @@ overviewRoute.get("/", (c) => {
   // about anyway, and it's free since we already need the hour series.)
   const p95Series = p95LatencyPerHour(filter)
   const p95_24h =
-    p95Series.length === 0
-      ? null
-      : Math.max(...p95Series.map((p) => p.p95))
+    p95Series.length === 0 ? null : Math.max(...p95Series.map((p) => p.p95))
 
   const keyCount = db
     .query<KeyCountRow, []>(
@@ -111,6 +111,7 @@ overviewRoute.get("/", (c) => {
     total_requests_24h: totalReq,
     total_prompt_tokens_24h: agg?.total_prompt ?? 0,
     total_completion_tokens_24h: agg?.total_completion ?? 0,
+    reported_nano_aiu_24h: agg?.total_nano_aiu ?? null,
     errors_24h: errors,
     error_rate_24h: totalReq > 0 ? errors / totalReq : 0,
     p95_latency_ms_24h: p95_24h,
@@ -133,9 +134,10 @@ overviewRoute.get("/", (c) => {
   if (topKeysRaw.length > 0) {
     const placeholders = topKeysRaw.map(() => "?").join(",")
     const rows = db
-      .query<KeyMetaRow, Array<string>>(
-        `SELECT id, label FROM keys WHERE id IN (${placeholders})`,
-      )
+      .query<
+        KeyMetaRow,
+        Array<string>
+      >(`SELECT id, label FROM keys WHERE id IN (${placeholders})`)
       .all(...topKeysRaw.map((r) => r.key_id))
     for (const r of rows) labelById.set(r.id, r.label)
   }
@@ -205,9 +207,10 @@ overviewRoute.get("/", (c) => {
   if (recentKeyIds.length > 0) {
     const placeholders = recentKeyIds.map(() => "?").join(",")
     const rows = db
-      .query<KeyMetaRow, Array<string>>(
-        `SELECT id, label FROM keys WHERE id IN (${placeholders})`,
-      )
+      .query<
+        KeyMetaRow,
+        Array<string>
+      >(`SELECT id, label FROM keys WHERE id IN (${placeholders})`)
       .all(...recentKeyIds)
     for (const r of rows) recentLabels.set(r.id, r.label)
   }
@@ -226,7 +229,8 @@ overviewRoute.get("/", (c) => {
   // System ------------------------------------------------------------------
   const config = getConfig()
   const system = {
-    auth_mode_label: state.authModeLabel ?? (config.features.auth ? "on" : "off (loopback)"),
+    auth_mode_label:
+      state.authModeLabel ?? (config.features.auth ? "on" : "off (loopback)"),
     bind_address: state.bindAddress ?? "unknown",
     config_version: config.version,
     vscode_version: state.vsCodeVersion ?? null,

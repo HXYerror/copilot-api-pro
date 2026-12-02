@@ -2,6 +2,7 @@ import type { ContentfulStatusCode } from "hono/utils/http-status"
 
 import consola from "consola"
 import { Hono, type Context } from "hono"
+import { streamSSE } from "hono/streaming"
 
 import type { TelemetryVar } from "~/middleware/telemetry"
 
@@ -11,6 +12,7 @@ import { readCopilotUsage } from "~/lib/copilot-usage"
 import { HTTPError } from "~/lib/error"
 import { getModelMode } from "~/lib/model-routing"
 import { checkRateLimit } from "~/lib/rate-limit"
+import { withKeepalive } from "~/lib/sse-keepalive"
 import { state } from "~/lib/state"
 import { isModelAllowed } from "~/middleware/auth"
 import {
@@ -18,8 +20,10 @@ import {
   type UpstreamCaptureFn,
 } from "~/services/copilot/create-chat-completions"
 
+import { geminiStream } from "./stream"
 import {
-  geminiTextRequest,
+  GeminiTranslationError,
+  geminiRequest,
   toChatPayload,
   toGeminiResponse,
 } from "./translation"
@@ -87,39 +91,61 @@ function resolveGeminiAlias(c: GeminiContext, alias: string) {
 
 async function generate(c: GeminiContext, model: string, stream: boolean) {
   const raw: unknown = await c.req.json().catch(() => undefined)
-  const input = geminiTextRequest.safeParse(raw)
+  const input = geminiRequest.safeParse(raw)
   if (!input.success) {
     return errorResponse(
       c,
       400,
-      "Expected Gemini text contents; tool execution and non-text parts are not supported",
+      "Unsupported Gemini request: expected text, inline images or function parts",
     )
   }
   await checkRateLimit(state)
   if (state.manualApprove) await awaitApproval()
 
   const response = await createChatCompletions(
-    toChatPayload(model, input.data),
+    {
+      ...toChatPayload(model, input.data),
+      ...(stream ? { stream: true } : {}),
+    },
     c.get("trace_capture_upstream"),
   )
   if (Symbol.asyncIterator in response) {
-    return errorResponse(c, 502, "Expected a buffered Copilot completion")
+    return streamSSE(c, async (output) => {
+      await withKeepalive(output, async (touch) => {
+        try {
+          for await (const chunk of geminiStream(response, model, (usage) =>
+            c.set("usage", usage),
+          )) {
+            if (output.aborted) break
+            await output.writeSSE({ data: JSON.stringify(chunk) })
+            touch()
+          }
+        } catch {
+          if (!output.aborted)
+            await output.writeSSE({
+              data: JSON.stringify({
+                error: {
+                  code: 502,
+                  status: "UNAVAILABLE",
+                  message: "Invalid or incomplete Copilot stream",
+                },
+              }),
+            })
+        }
+      })
+    })
   }
   c.set("usage", readCopilotUsage(response))
   const body = toGeminiResponse(response)
   if (!body)
     return errorResponse(c, 502, "Copilot returned no compatible candidate")
-  if (!stream) return c.json(body)
-
-  // Buffer one upstream completion and emit it as a Gemini SSE event.
-  // An upstream non-2xx remains an HTTP error before any SSE bytes are sent.
-  return c.body(`data: ${JSON.stringify(body)}\n\n`, 200, {
-    "content-type": "text/event-stream; charset=utf-8",
-    "cache-control": "no-cache",
-  })
+  return c.json(body)
 }
 
 async function handleGeminiError(c: GeminiContext, error: unknown) {
+  if (error instanceof GeminiTranslationError) {
+    return errorResponse(c, 400, error.message)
+  }
   if (error instanceof HTTPError) {
     const body = (await error.response.json().catch(() => undefined)) as
       | { error?: { message?: unknown } }

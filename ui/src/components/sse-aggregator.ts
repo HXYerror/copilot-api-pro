@@ -44,6 +44,7 @@ export interface AggregatedAnthropicMessage {
   stop_reason?: string
   stop_sequence?: string | null
   usage?: Record<string, unknown>
+  copilot_usage?: Record<string, unknown>
 }
 
 export interface AggregatedOpenAiChat {
@@ -56,6 +57,7 @@ export interface AggregatedOpenAiChat {
     finish_reason: string | null
   }>
   usage?: Record<string, unknown>
+  copilot_usage?: Record<string, unknown>
 }
 
 export type AggregatedResponse =
@@ -220,6 +222,9 @@ function applyMessageStart(
   if (m["usage"] && typeof m["usage"] === "object") {
     msg.usage = m["usage"] as Record<string, unknown>
   }
+  if (m["copilot_usage"] && typeof m["copilot_usage"] === "object") {
+    msg.copilot_usage = m["copilot_usage"] as Record<string, unknown>
+  }
 }
 
 function applyContentBlockStart(
@@ -270,6 +275,12 @@ function applyMessageDelta(
   data: Record<string, unknown>,
   msg: AggregatedAnthropicMessage,
 ): void {
+  if (data["copilot_usage"] && typeof data["copilot_usage"] === "object") {
+    msg.copilot_usage = {
+      ...msg.copilot_usage,
+      ...(data["copilot_usage"] as Record<string, unknown>),
+    }
+  }
   const delta = data["delta"] as Record<string, unknown> | undefined
   if (delta) {
     const sr = strOrUndef(delta["stop_reason"])
@@ -336,6 +347,7 @@ function aggregateOpenAiChatEvents(
   let content = ""
   let finish_reason: string | null = null
   let usage: Record<string, unknown> | undefined
+  let copilotUsage: Record<string, unknown> | undefined
 
   for (const ev of events) {
     if (ev.done) continue
@@ -347,6 +359,7 @@ function aggregateOpenAiChatEvents(
     if (d["usage"] && typeof d["usage"] === "object") {
       usage = d["usage"] as Record<string, unknown>
     }
+    copilotUsage = mergeBilling(copilotUsage, d["copilot_usage"])
     const choices = d["choices"]
     if (!Array.isArray(choices) || choices.length === 0) continue
     const c0 = choices[0] as {
@@ -373,7 +386,16 @@ function aggregateOpenAiChatEvents(
       },
     ],
     usage,
+    ...(copilotUsage ? { copilot_usage: copilotUsage } : {}),
   }
+}
+
+function mergeBilling(
+  previous: Record<string, unknown> | undefined,
+  current: unknown,
+) {
+  if (!current || typeof current !== "object") return previous
+  return { ...previous, ...current }
 }
 
 // ---------------------------------------------------------------------------

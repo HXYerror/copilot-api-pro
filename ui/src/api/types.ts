@@ -29,6 +29,7 @@ export interface MeResponse {
 export interface OverviewKpis {
   total_requests_24h: number
   total_prompt_tokens_24h: number
+  reported_nano_aiu_24h: number | null
   total_completion_tokens_24h: number
   errors_24h: number
   error_rate_24h: number
@@ -262,12 +263,10 @@ export interface LogEntry {
   cache_read_tokens: number | null
   /** Copilot cache_write tokens (prompt-cache creations). */
   cache_creation_tokens: number | null
-  /**
-   * Reasoning/thinking tokens. ONLY exposed on OpenAI /responses replies
-   * via `usage.output_tokens_details.reasoning_tokens`. Anthropic
-   * /v1/messages doesn't break this out — those rows stay null.
-   */
+  /** Reasoning token subset of the output, when reported by upstream. */
   reasoning_tokens: number | null
+  total_tokens: number | null
+  total_nano_aiu: number | null
 }
 
 export interface LogsListResponse {
