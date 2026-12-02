@@ -6397,8 +6397,8 @@ function wrapResponseForCapture(c, onFinish) {
 				}
 			},
 			cancel() {
-				fire();
 				sourceReader.cancel().catch(() => {});
+				fire();
 			}
 		});
 		c.res = new Response(wrapped, {
@@ -6989,7 +6989,7 @@ function sanitiseCopilotChatPayload(payload) {
 		max_tokens: limit
 	};
 }
-const createChatCompletions = async (payload, onUpstream) => {
+const createChatCompletions = async (payload, onUpstream, streamOptions) => {
 	if (!state.copilotToken) throw new Error("Copilot token not found");
 	const enableVision = payload.messages.some((x) => typeof x.content !== "string" && x.content?.some((x$1) => x$1.type === "image_url"));
 	const isAgentCall$1 = payload.messages.some((msg) => ["assistant", "tool"].includes(msg.role));
@@ -7003,13 +7003,43 @@ const createChatCompletions = async (payload, onUpstream) => {
 		stream_options: { include_usage: true }
 	} : sanitised;
 	const url = `${copilotBaseUrl(state)}/chat/completions`;
-	const response = await fetch(url, {
+	let response = await fetch(url, {
 		method: "POST",
 		headers,
-		body: JSON.stringify(upstreamPayload)
+		body: JSON.stringify(upstreamPayload),
+		signal: streamOptions?.signal
 	});
 	if (onUpstream) try {
-		const responseBody = payload.stream ? void 0 : await response.clone().text();
+		const { status, headers: responseHeaders } = response;
+		let responseBody;
+		let captured;
+		let truncated = false;
+		if (!payload.stream || streamOptions && !response.ok) responseBody = await response.clone().text();
+		else if (streamOptions && response.body) {
+			const decoder = new TextDecoder();
+			let remaining = 256 * 1024;
+			let buffer = "";
+			captured = buffer;
+			const body = response.body.pipeThrough(new TransformStream({
+				transform(chunk, controller) {
+					const size = Math.min(chunk.byteLength, remaining);
+					if (size > 0) {
+						buffer += decoder.decode(chunk.subarray(0, size), { stream: true });
+						remaining -= size;
+						captured = buffer;
+					}
+					if (chunk.byteLength > size) truncated = true;
+					controller.enqueue(chunk);
+				},
+				flush() {
+					captured = buffer + decoder.decode();
+				}
+			}), { signal: streamOptions.signal });
+			response = new Response(body, {
+				status,
+				headers: responseHeaders
+			});
+		}
 		onUpstream({
 			req: {
 				method: "POST",
@@ -7018,9 +7048,12 @@ const createChatCompletions = async (payload, onUpstream) => {
 				body: upstreamPayload
 			},
 			res: {
-				status: response.status,
-				headers: response.headers,
-				body: responseBody
+				status,
+				headers: responseHeaders,
+				get body() {
+					if (captured === void 0) return responseBody;
+					return truncated ? `${captured}[TRUNCATED]` : captured;
+				}
 			}
 		});
 	} catch (err) {
@@ -7030,9 +7063,22 @@ const createChatCompletions = async (payload, onUpstream) => {
 		consola.error("Failed to create chat completions", response);
 		throw new HTTPError("Failed to create chat completions", response);
 	}
-	if (payload.stream) return events(response);
+	if (payload.stream) {
+		if (streamOptions) return observeEvents(response, streamOptions);
+		return events(response);
+	}
 	return await response.json();
 };
+async function* observeEvents(response, { signal, onFirstEvent }) {
+	let received = false;
+	for await (const event of events(response, signal)) {
+		if (!received && event.data) {
+			received = true;
+			onFirstEvent();
+		}
+		yield event;
+	}
+}
 
 //#endregion
 //#region src/routes/chat-completions/handler.ts
@@ -7251,6 +7297,7 @@ const geminiRequest = z.object({
 		topP: z.number().optional(),
 		stopSequences: z.array(z.string()).optional(),
 		candidateCount: z.literal(1).optional(),
+		thinkingConfig: z.object({ includeThoughts: z.boolean().optional() }).optional(),
 		responseMimeType: z.enum(["text/plain", "application/json"]).optional(),
 		responseSchema: z.never().optional(),
 		responseJsonSchema: z.never().optional()
@@ -7437,10 +7484,15 @@ function geminiUsage(usage) {
 		thoughtsTokenCount: thoughts
 	};
 }
-function toGeminiResponse(response) {
+function toGeminiResponse(response, includeThoughts = false) {
 	const choice = response.choices.at(0);
 	if (!choice || ["error", "unknown"].includes(choice.finish_reason)) return void 0;
 	const parts = [];
+	const thought = choice.message.reasoning_text || choice.message.reasoning_content;
+	if (includeThoughts && thought) parts.push({
+		text: thought,
+		thought: true
+	});
 	if (typeof choice.message.content === "string" && choice.message.content) parts.push({ text: choice.message.content });
 	for (const call of choice.message.tool_calls ?? []) parts.push(geminiToolPart(call));
 	return {
@@ -7480,7 +7532,28 @@ function collectToolDeltas(tools, delta) {
 		tools.set(fragment.index, call);
 	}
 }
-async function* geminiStream(upstream, model, onUsage) {
+function completeToolParts(tools) {
+	const parts = [...tools].sort(([a], [b]) => a - b).map(([, call]) => {
+		if (!call.function.name) throw new Error("Copilot returned an unnamed function call");
+		return geminiToolPart({
+			...call,
+			id: call.id || `gemini_call_${crypto.randomUUID()}`
+		});
+	});
+	tools.clear();
+	return parts;
+}
+function textParts(delta, includeThoughts) {
+	const parts = [];
+	const thought = delta?.reasoning_text || delta?.reasoning_content;
+	if (includeThoughts && thought) parts.push({
+		text: thought,
+		thought: true
+	});
+	if (delta?.content) parts.push({ text: delta.content });
+	return parts;
+}
+async function* geminiStream(upstream, { model, onUsage, includeThoughts }) {
 	const tools = /* @__PURE__ */ new Map();
 	let usage;
 	let finish;
@@ -7510,18 +7583,8 @@ async function* geminiStream(upstream, model, onUsage) {
 		if (!choice) continue;
 		if (choice.finish_reason) finish = choice.finish_reason;
 		collectToolDeltas(tools, choice.delta);
-		if (choice.delta?.content) yield candidate([{ text: choice.delta.content }]);
-		if (finish && tools.size > 0) {
-			const parts = [...tools].sort(([a], [b]) => a - b).map(([, call]) => {
-				if (!call.function.name) throw new Error("Copilot returned an unnamed function call");
-				return geminiToolPart({
-					...call,
-					id: call.id || `gemini_call_${crypto.randomUUID()}`
-				});
-			});
-			tools.clear();
-			yield candidate(parts);
-		}
+		for (const part$1 of textParts(choice.delta, includeThoughts)) yield candidate([part$1]);
+		if (finish && tools.size > 0) yield candidate(completeToolParts(tools));
 	}
 	if (!finish) throw new Error("Copilot stream ended without a final status");
 	yield {
@@ -7588,29 +7651,57 @@ async function generate(c, model, stream) {
 	if (!input.success) return errorResponse(c, 400, "Unsupported Gemini request: expected text, inline images or function parts");
 	await checkRateLimit(state);
 	if (state.manualApprove) await awaitApproval();
+	const includeThoughts = input.data.generationConfig?.thinkingConfig?.includeThoughts;
+	const started = performance.now();
+	const elapsed = () => Math.round(performance.now() - started);
+	const abort = new AbortController();
+	const signal = AbortSignal.any([c.req.raw.signal, abort.signal]);
+	const progress = {};
+	if (stream) c.set("trace_meta", {
+		...c.get("trace_meta"),
+		gemini_stream: progress
+	});
 	const response = await createChatCompletions({
 		...toChatPayload(model, input.data),
 		...stream ? { stream: true } : {}
-	}, c.get("trace_capture_upstream"));
+	}, c.get("trace_capture_upstream"), stream ? {
+		signal,
+		onFirstEvent: () => {
+			progress.upstream_first_event_ms = elapsed();
+		}
+	} : void 0);
 	if (Symbol.asyncIterator in response) return streamSSE(c, async (output) => {
+		output.onAbort(() => {
+			progress.outcome ??= "downstream_cancelled";
+			abort.abort();
+		});
 		await withKeepalive(output, async (touch) => {
 			try {
-				for await (const chunk of geminiStream(response, model, (usage) => c.set("usage", usage))) {
-					if (output.aborted) break;
+				for await (const chunk of geminiStream(response, {
+					model,
+					onUsage: (usage) => c.set("usage", usage),
+					includeThoughts
+				})) {
+					if (signal.aborted) break;
+					progress.downstream_first_event_ms ??= elapsed();
 					await output.writeSSE({ data: JSON.stringify(chunk) });
 					touch();
 				}
+				progress.outcome ??= signal.aborted ? "downstream_cancelled" : "completed";
 			} catch {
-				if (!output.aborted) await output.writeSSE({ data: JSON.stringify({ error: {
+				progress.outcome ??= signal.aborted ? "downstream_cancelled" : "stream_error";
+				if (!signal.aborted) await output.writeSSE({ data: JSON.stringify({ error: {
 					code: 502,
 					status: "UNAVAILABLE",
 					message: "Invalid or incomplete Copilot stream"
 				} }) });
+			} finally {
+				abort.abort();
 			}
 		});
 	});
 	c.set("usage", readCopilotUsage(response));
-	const body = toGeminiResponse(response);
+	const body = toGeminiResponse(response, includeThoughts);
 	if (!body) return errorResponse(c, 502, "Copilot returned no compatible candidate");
 	return c.json(body);
 }
@@ -9157,12 +9248,12 @@ function translateReasoningItem(item) {
 	return block;
 }
 function translateMessageItem(item) {
-	const textParts = item.content.filter((p) => p.type === "output_text");
+	const textParts$1 = item.content.filter((p) => p.type === "output_text");
 	const refusalParts = item.content.filter((p) => p.type === "refusal");
-	if (textParts.length === 0 && refusalParts.length === 0) return [];
+	if (textParts$1.length === 0 && refusalParts.length === 0) return [];
 	return [{
 		type: "text",
-		text: [...textParts.map((p) => p.text), ...refusalParts.map((p) => p.refusal)].join("")
+		text: [...textParts$1.map((p) => p.text), ...refusalParts.map((p) => p.refusal)].join("")
 	}];
 }
 function translateFunctionCallItem(item) {
