@@ -5,6 +5,7 @@ import { Hono, type Context } from "hono"
 import { streamSSE } from "hono/streaming"
 
 import type { TelemetryVar } from "~/middleware/telemetry"
+import type { TraceVar } from "~/middleware/trace"
 
 import { awaitApproval } from "~/lib/approval"
 import { getConfig } from "~/lib/config-store"
@@ -29,7 +30,10 @@ import {
 } from "./translation"
 
 type GeminiEnv = {
-  Variables: TelemetryVar & { trace_capture_upstream?: UpstreamCaptureFn }
+  Variables: TelemetryVar
+    & Pick<TraceVar, "trace_meta"> & {
+      trace_capture_upstream?: UpstreamCaptureFn
+    }
 }
 type GeminiContext = Context<GeminiEnv>
 
@@ -138,26 +142,58 @@ async function generate(c: GeminiContext, model: string, stream: boolean) {
   await checkRateLimit(state)
   if (state.manualApprove) await awaitApproval()
 
+  const includeThoughts =
+    input.data.generationConfig?.thinkingConfig?.includeThoughts
+  const started = performance.now()
+  const elapsed = () => Math.round(performance.now() - started)
+  const abort = new AbortController()
+  const signal = AbortSignal.any([c.req.raw.signal, abort.signal])
+  const progress: {
+    upstream_first_event_ms?: number
+    downstream_first_event_ms?: number
+    outcome?: "completed" | "downstream_cancelled" | "stream_error"
+  } = {}
+  if (stream)
+    c.set("trace_meta", { ...c.get("trace_meta"), gemini_stream: progress })
   const response = await createChatCompletions(
     {
       ...toChatPayload(model, input.data),
       ...(stream ? { stream: true } : {}),
     },
     c.get("trace_capture_upstream"),
+    stream ?
+      {
+        signal,
+        onFirstEvent: () => {
+          progress.upstream_first_event_ms = elapsed()
+        },
+      }
+    : undefined,
   )
   if (Symbol.asyncIterator in response) {
     return streamSSE(c, async (output) => {
+      output.onAbort(() => {
+        progress.outcome ??= "downstream_cancelled"
+        abort.abort()
+      })
       await withKeepalive(output, async (touch) => {
         try {
-          for await (const chunk of geminiStream(response, model, (usage) =>
-            c.set("usage", usage),
-          )) {
-            if (output.aborted) break
+          for await (const chunk of geminiStream(response, {
+            model,
+            onUsage: (usage) => c.set("usage", usage),
+            includeThoughts,
+          })) {
+            if (signal.aborted) break
+            progress.downstream_first_event_ms ??= elapsed()
             await output.writeSSE({ data: JSON.stringify(chunk) })
             touch()
           }
+          progress.outcome ??=
+            signal.aborted ? "downstream_cancelled" : "completed"
         } catch {
-          if (!output.aborted)
+          progress.outcome ??=
+            signal.aborted ? "downstream_cancelled" : "stream_error"
+          if (!signal.aborted)
             await output.writeSSE({
               data: JSON.stringify({
                 error: {
@@ -167,12 +203,14 @@ async function generate(c: GeminiContext, model: string, stream: boolean) {
                 },
               }),
             })
+        } finally {
+          abort.abort()
         }
       })
     })
   }
   c.set("usage", readCopilotUsage(response))
-  const body = toGeminiResponse(response)
+  const body = toGeminiResponse(response, includeThoughts)
   if (!body)
     return errorResponse(c, 502, "Copilot returned no compatible candidate")
   return c.json(body)

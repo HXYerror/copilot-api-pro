@@ -1,3 +1,4 @@
+/* eslint max-lines: ["error", { "max": 850, "skipBlankLines": true, "skipComments": true }] */
 import {
   afterAll,
   afterEach,
@@ -69,11 +70,23 @@ function makeTmpConfig(
     // Pre-register model names used by this test file so the D-013
     // default-model interceptor passes them through unchanged.
     models: {
-      "gpt-4o": { upstream: "gpt-4o", enabled: true, allowed_keys: ["*"] },
+      "gpt-4o": {
+        upstream: "gpt-4o",
+        enabled: true,
+        allowed_keys: ["*"],
+        default_effort: "",
+      },
+      "gemini-4-carbon": {
+        upstream: "gemini-4-carbon",
+        enabled: true,
+        allowed_keys: ["*"],
+        default_effort: "",
+      },
       "claude-sonnet-4-5": {
         upstream: "claude-sonnet-4-5",
         enabled: true,
         allowed_keys: ["*"],
+        default_effort: "",
       },
     },
     retention: {
@@ -695,6 +708,7 @@ function chatCompletionFetchMock(): typeof fetch {
   return mockFn
 }
 
+// eslint-disable-next-line max-lines-per-function -- share the trace DB and fetch lifecycle
 describe("trace middleware — end-to-end", () => {
   beforeAll(async () => {
     const { state } = await import("../src/lib/state")
@@ -936,4 +950,85 @@ describe("trace middleware — end-to-end", () => {
     expect(typeof resLeg.body).toBe("string")
     expect((resLeg.body ?? "").length).toBeGreaterThan(0)
   })
+
+  test.each(["completed", "downstream_cancelled", "stream_error"] as const)(
+    "captures Gemini upstream SSE and stream outcome: %s",
+    async (outcome) => {
+      await loadConfig(makeTmpConfig(testDir, { auth: true, debug: true }))
+      const { plain, row } = createKey({ tier: "client" })
+      const chunk =
+        'data: {"choices":[{"delta":{"reasoning_content":"synthetic progress"}}]}\n\n'
+      const end =
+        'data: {"choices":[{"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n'
+      const body = new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(
+            new TextEncoder().encode(
+              chunk + (outcome === "completed" ? end : ""),
+            ),
+          )
+          if (outcome !== "downstream_cancelled") controller.close()
+        },
+      })
+      let upstreamSignal: AbortSignal | null | undefined
+      globalThis.fetch = Object.assign(
+        (_url: Parameters<typeof fetch>[0], init?: RequestInit) => {
+          upstreamSignal = init?.signal
+          return Promise.resolve(new Response(body))
+        },
+        { preconnect: globalThis.fetch.preconnect },
+      )
+      const response = await server.request(
+        "/v1beta/models/gemini-4-carbon:streamGenerateContent",
+        {
+          method: "POST",
+          headers: {
+            authorization: `Bearer ${plain}`,
+            "content-type": "application/json",
+          },
+          body: JSON.stringify({
+            contents: [{ parts: [{ text: "hello" }] }],
+            generationConfig: { thinkingConfig: { includeThoughts: true } },
+          }),
+        },
+      )
+      expect(response.status).toBe(200)
+      if (outcome === "downstream_cancelled") {
+        const reader = response.body?.getReader()
+        if (!reader) throw new Error("Missing Gemini response stream")
+        expect((await reader.read()).done).toBe(false)
+        await reader.cancel()
+        expect(upstreamSignal?.aborted).toBe(true)
+      } else {
+        expect(await response.text()).toContain(
+          outcome === "completed" ?
+            '"finishReason":"STOP"'
+          : '"status":"UNAVAILABLE"',
+        )
+      }
+      const file = fs.readFileSync(traceFilePath(todayDateStr()), "utf8")
+      const record = file.split("\n").findLast((line) => line.includes(row.id))
+      if (!record) throw new Error("Missing Gemini trace")
+      const trace = JSON.parse(record) as {
+        upstream_res: { body: string }
+        meta: {
+          gemini_stream: {
+            outcome: string
+            upstream_first_event_ms: number
+            downstream_first_event_ms: number
+          }
+        }
+      }
+      expect(trace.upstream_res.body).toBe(
+        chunk + (outcome === "completed" ? end : ""),
+      )
+      expect(trace.meta.gemini_stream.outcome).toBe(outcome)
+      expect(
+        trace.meta.gemini_stream.upstream_first_event_ms,
+      ).toBeGreaterThanOrEqual(0)
+      expect(
+        trace.meta.gemini_stream.downstream_first_event_ms,
+      ).toBeGreaterThanOrEqual(trace.meta.gemini_stream.upstream_first_event_ms)
+    },
+  )
 })

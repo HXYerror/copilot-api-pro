@@ -80,8 +80,8 @@ describe("Gemini API", () => {
       `GET ${url}?[REDACTED] 401`,
     )
     for (const headers of [
-      { "x-goog-api-key": key },
-      { authorization: `Bearer ${key}` },
+      new Headers({ "x-goog-api-key": key }),
+      new Headers({ authorization: `Bearer ${key}` }),
     ]) {
       const response = await server.request(url, { headers })
       expect(response.status).toBe(200)
@@ -130,92 +130,150 @@ describe("Gemini API", () => {
     expect((await request(operation, requiredTool, key)).status).toBe(400)
     expect((await request(operation, media, key)).status).toBe(400)
   })
+})
 
-  test("preserves multi-turn text, filters client keys and sends exactly one limit", async () => {
-    const calls: Array<unknown> = []
-    const upstream = (
-      _url: Parameters<typeof fetch>[0],
-      init?: RequestInit,
-    ) => {
-      const body = init?.body
-      if (typeof body !== "string") throw new Error("Missing body")
-      expect(new Headers(init?.headers).get("x-goog-api-key")).toBeNull()
-      calls.push(JSON.parse(body) as unknown)
-      const event = (value: unknown) => `data: ${JSON.stringify(value)}\n\n`
-      const sse = [
-        event({ model, choices: [{ delta: { content: "an" } }] }),
-        event({
-          model,
-          choices: [{ delta: { content: "swer" }, finish_reason: "stop" }],
-        }),
-        event({
-          model,
-          choices: [],
-          usage: { prompt_tokens: 9, completion_tokens: 1, total_tokens: 10 },
-        }),
-        "data: [DONE]\n\n",
-      ].join("")
-      return Promise.resolve(
-        new Response(sse, { headers: { "content-type": "text/event-stream" } }),
+test.each([true, false])(
+  "streams thoughts before the tool finishes only when requested (%s)",
+  async (includeThoughts) => {
+    const { readable, writable } = new TransformStream<Uint8Array>()
+    const writer = writable.getWriter()
+    const encoder = new TextEncoder()
+    const send = (choice: unknown) =>
+      writer.write(
+        encoder.encode(
+          `data: ${JSON.stringify({ model, choices: [choice] })}\n\n`,
+        ),
       )
-    }
-    const mock = spyOn(globalThis, "fetch").mockImplementation(
-      Object.assign(upstream, { preconnect: globalThis.fetch.preconnect }),
+    const mock = spyOn(globalThis, "fetch").mockResolvedValue(
+      new Response(readable),
     )
     try {
-      const input = {
-        contents: [
-          ...contents,
-          { role: "model", parts: [{ text: "previous" }] },
-          ...contents,
-        ],
-        systemInstruction: { parts: [{ text: "system" }] },
-        generationConfig: {
-          maxOutputTokens: 512,
-          thinkingConfig: { thinkingLevel: "MEDIUM" },
+      const res = await request(
+        `${alias}:streamGenerateContent`,
+        {
+          contents,
+          generationConfig: { thinkingConfig: { includeThoughts } },
         },
-        tools: [{ functionDeclarations: [{ name: "read_file" }] }],
-      }
-      const response = await request(
-        `${alias}:streamGenerateContent?alt=sse`,
-        input,
         key,
       )
-      expect(response.status).toBe(200)
-      expect(response.headers.get("content-type")).toContain(
-        "text/event-stream",
-      )
-      const body = await response.text()
-      expect(body).toContain('"parts":[{"text":"an"}]')
-      expect(body).toContain('"parts":[{"text":"swer"}]')
-      expect(body).toContain('"totalTokenCount":10')
-      expect(calls).toEqual([
-        {
-          model,
-          messages: [
-            { role: "system", content: "system" },
-            { role: "user", content: "hello" },
-            { role: "assistant", content: "previous" },
-            { role: "user", content: "hello" },
-          ],
-          max_tokens: 512,
-          stream: true,
-          stream_options: { include_usage: true },
-          tools: [
+      const reader = res.body?.getReader()
+      if (!reader) throw new Error("Missing Gemini response stream")
+      const read = async () => {
+        const result = await reader.read()
+        return result.done ? "" : (
+            new TextDecoder().decode(result.value as Uint8Array)
+          )
+      }
+      await send({ delta: { reasoning_text: "working" } })
+      if (includeThoughts)
+        expect(await read()).toContain('"text":"working","thought":true')
+      await send({
+        delta: {
+          tool_calls: [
             {
-              type: "function",
-              function: {
-                name: "read_file",
-                parameters: { type: "object", properties: {} },
-              },
+              index: 0,
+              id: "call_1",
+              function: { name: "demo", arguments: '{"arg":' },
             },
           ],
         },
-      ])
+      })
+      await send({
+        delta: { tool_calls: [{ index: 0, function: { arguments: "1}" } }] },
+        finish_reason: "tool_calls",
+      })
+      expect(await read()).toContain(
+        '"functionCall":{"id":"call_1","name":"demo","args":{"arg":1}}',
+      )
+      await writer.write(encoder.encode("data: [DONE]\n\n"))
+      expect(await read()).toContain('"finishReason":"STOP"')
+      expect((await reader.read()).done).toBe(true)
     } finally {
+      void writer.abort().catch(() => {})
       mock.mockRestore()
     }
-  })
+  },
+)
+
+test("preserves multi-turn text, filters client keys and sends exactly one limit", async () => {
+  const calls: Array<unknown> = []
+  const upstream = (_url: Parameters<typeof fetch>[0], init?: RequestInit) => {
+    const body = init?.body
+    if (typeof body !== "string") throw new Error("Missing body")
+    expect(new Headers(init?.headers).get("x-goog-api-key")).toBeNull()
+    calls.push(JSON.parse(body) as unknown)
+    const event = (value: unknown) => `data: ${JSON.stringify(value)}\n\n`
+    const sse = [
+      event({ model, choices: [{ delta: { content: "an" } }] }),
+      event({
+        model,
+        choices: [{ delta: { content: "swer" }, finish_reason: "stop" }],
+      }),
+      event({
+        model,
+        choices: [],
+        usage: { prompt_tokens: 9, completion_tokens: 1, total_tokens: 10 },
+      }),
+      "data: [DONE]\n\n",
+    ].join("")
+    return Promise.resolve(
+      new Response(sse, { headers: { "content-type": "text/event-stream" } }),
+    )
+  }
+  const mock = spyOn(globalThis, "fetch").mockImplementation(
+    Object.assign(upstream, { preconnect: globalThis.fetch.preconnect }),
+  )
+  try {
+    const input = {
+      contents: [
+        ...contents,
+        { role: "model", parts: [{ text: "previous" }] },
+        ...contents,
+      ],
+      systemInstruction: { parts: [{ text: "system" }] },
+      generationConfig: {
+        maxOutputTokens: 512,
+        thinkingConfig: { thinkingLevel: "MEDIUM" },
+      },
+      tools: [{ functionDeclarations: [{ name: "read_file" }] }],
+    }
+    const response = await request(
+      `${alias}:streamGenerateContent?alt=sse`,
+      input,
+      key,
+    )
+    expect(response.status).toBe(200)
+    expect(response.headers.get("content-type")).toContain("text/event-stream")
+    const body = await response.text()
+    expect(body).toContain('"parts":[{"text":"an"}]')
+    expect(body).toContain('"parts":[{"text":"swer"}]')
+    expect(body).toContain('"totalTokenCount":10')
+    expect(calls).toEqual([
+      {
+        model,
+        messages: [
+          { role: "system", content: "system" },
+          { role: "user", content: "hello" },
+          { role: "assistant", content: "previous" },
+          { role: "user", content: "hello" },
+        ],
+        max_tokens: 512,
+        stream: true,
+        stream_options: { include_usage: true },
+        tools: [
+          {
+            type: "function",
+            function: {
+              name: "read_file",
+              parameters: { type: "object", properties: {} },
+            },
+          },
+        ],
+      },
+    ])
+  } finally {
+    mock.mockRestore()
+  }
 })
 
 test("assembles split tools, accepts AGY's model-role tool result and lifts tool images", async () => {
