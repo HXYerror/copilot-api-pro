@@ -47,13 +47,7 @@ function sanitiseCopilotChatPayload(payload: ChatCompletionsPayload) {
   return isNullish(limit) ? rest : { ...rest, max_tokens: limit }
 }
 
-export const createChatCompletions = async (
-  payload: ChatCompletionsPayload,
-  onUpstream?: UpstreamCaptureFn,
-  streamOptions?: { signal: AbortSignal; onFirstEvent: () => void },
-) => {
-  if (!state.copilotToken) throw new Error("Copilot token not found")
-
+function chatHeaders(payload: ChatCompletionsPayload): Record<string, string> {
   const enableVision = payload.messages.some(
     (x) =>
       typeof x.content !== "string"
@@ -67,11 +61,24 @@ export const createChatCompletions = async (
   )
 
   // Build headers and add X-Initiator
-  const headers: Record<string, string> = {
+  return {
     ...copilotHeaders(state, enableVision),
     "X-Initiator": isAgentCall ? "agent" : "user",
   }
+}
 
+export const createChatCompletions = async (
+  payload: ChatCompletionsPayload,
+  onUpstream?: UpstreamCaptureFn,
+  streamOptions?: {
+    signal: AbortSignal
+    onHeaders: () => void
+    onFirstEvent: () => void
+  },
+) => {
+  if (!state.copilotToken) throw new Error("Copilot token not found")
+
+  const headers = chatHeaders(payload)
   const sanitised = sanitiseCopilotChatPayload(payload)
 
   // Issue #34 (F3.A): for streaming requests, ask upstream to emit a final
@@ -87,77 +94,102 @@ export const createChatCompletions = async (
     : sanitised
 
   const url = `${copilotBaseUrl(state)}/chat/completions`
-  let response = await fetch(url, {
+  const request = { method: "POST", url, headers, body: upstreamPayload }
+  if (streamOptions) onUpstream?.({ req: request })
+  const response = await fetch(url, {
     method: "POST",
     headers,
     body: JSON.stringify(upstreamPayload),
     signal: streamOptions?.signal,
   })
+  streamOptions?.onHeaders()
 
-  if (onUpstream) {
-    try {
-      const { status, headers: responseHeaders } = response
-      let responseBody: string | undefined
-      let captured: string | undefined
-      let truncated = false
-      if (!payload.stream || (streamOptions && !response.ok)) {
-        responseBody = await response.clone().text()
-      } else if (streamOptions && response.body) {
-        // Tap the same stream the parser reads, not a tee. A trace snapshot
-        // can read partial bytes immediately even if the client disconnects.
-        const decoder = new TextDecoder()
-        let remaining = 256 * 1024
-        let buffer = ""
-        captured = buffer
-        const body = response.body.pipeThrough(
-          new TransformStream<Uint8Array, Uint8Array>({
-            transform(chunk, controller) {
-              const size = Math.min(chunk.byteLength, remaining)
-              if (size > 0) {
-                buffer += decoder.decode(chunk.subarray(0, size), {
-                  stream: true,
-                })
-                remaining -= size
-                captured = buffer
-              }
-              if (chunk.byteLength > size) truncated = true
-              controller.enqueue(chunk)
-            },
-            flush() {
-              captured = buffer + decoder.decode()
-            },
-          }),
-          { signal: streamOptions.signal },
-        )
-        response = new Response(body, { status, headers: responseHeaders })
-      }
-      onUpstream({
-        req: { method: "POST", url, headers, body: upstreamPayload },
-        res: {
-          status,
-          headers: responseHeaders,
-          get body() {
-            if (captured === undefined) return responseBody
-            return truncated ? `${captured}[TRUNCATED]` : captured
-          },
-        },
-      })
-    } catch (err) {
-      consola.warn(`[trace] upstream capture failed: ${String(err)}`)
-    }
-  }
-
-  if (!response.ok) {
-    consola.error("Failed to create chat completions", response)
-    throw new HTTPError("Failed to create chat completions", response)
+  const upstream = await captureChatResponse(response, {
+    request,
+    onUpstream,
+    streamOptions,
+    stream: payload.stream === true,
+  })
+  if (!upstream.ok) {
+    consola.error("Failed to create chat completions", upstream)
+    throw new HTTPError("Failed to create chat completions", upstream)
   }
 
   if (payload.stream) {
-    if (streamOptions) return observeEvents(response, streamOptions)
-    return events(response)
+    if (streamOptions) return observeEvents(upstream, streamOptions)
+    return events(upstream)
   }
 
-  return (await response.json()) as ChatCompletionResponse
+  return (await upstream.json()) as ChatCompletionResponse
+}
+
+async function captureChatResponse(
+  response: Response,
+  {
+    request,
+    onUpstream,
+    streamOptions,
+    stream,
+  }: {
+    request: Parameters<UpstreamCaptureFn>[0]["req"]
+    onUpstream?: UpstreamCaptureFn
+    streamOptions?: { signal: AbortSignal }
+    stream: boolean
+  },
+) {
+  if (!onUpstream) return response
+  let forward = response
+  try {
+    const { status, headers: responseHeaders } = response
+    let responseBody: string | undefined
+    let captured: string | undefined
+    let truncated = false
+    if (!stream || (streamOptions && !response.ok)) {
+      responseBody = await response.clone().text()
+    } else if (streamOptions && response.body) {
+      // Tap the same stream the parser reads, not a tee. A trace snapshot
+      // can read partial bytes immediately even if the client disconnects.
+      const decoder = new TextDecoder()
+      let remaining = 256 * 1024
+      let buffer = ""
+      captured = buffer
+      const body = response.body.pipeThrough(
+        new TransformStream<Uint8Array, Uint8Array>({
+          transform(chunk, controller) {
+            const size = Math.min(chunk.byteLength, remaining)
+            if (size > 0) {
+              buffer += decoder.decode(chunk.subarray(0, size), {
+                stream: true,
+              })
+              remaining -= size
+              captured = buffer
+            }
+            if (chunk.byteLength > size) truncated = true
+            controller.enqueue(chunk)
+          },
+          flush() {
+            captured = buffer + decoder.decode()
+          },
+        }),
+        { signal: streamOptions.signal },
+      )
+      forward = new Response(body, { status, headers: responseHeaders })
+    }
+    onUpstream({
+      req: request,
+      res: {
+        status,
+        headers: responseHeaders,
+        get body() {
+          if (captured === undefined) return responseBody
+          return truncated ? `${captured}[TRUNCATED]` : captured
+        },
+      },
+    })
+  } catch (err) {
+    consola.warn(`[trace] upstream capture failed: ${String(err)}`)
+  }
+  return forward
 }
 
 async function* observeEvents(

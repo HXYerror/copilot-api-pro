@@ -164,6 +164,7 @@ test.each([true, false])(
             new TextDecoder().decode(result.value as Uint8Array)
           )
       }
+      expect(await read()).toBe(": keepalive\n\n")
       await send({ delta: { reasoning_text: "working" } })
       if (includeThoughts)
         expect(await read()).toContain('"text":"working","thought":true')
@@ -194,6 +195,74 @@ test.each([true, false])(
     }
   },
 )
+
+test("flushes a heartbeat before upstream headers and preserves a later HTTP error in SSE", async () => {
+  const upstream = Promise.withResolvers<Response>()
+  const mock = spyOn(globalThis, "fetch").mockReturnValue(upstream.promise)
+  try {
+    const res = await request(
+      `${alias}:streamGenerateContent`,
+      { contents },
+      key,
+    )
+    expect(res.status).toBe(200)
+    const reader = res.body?.getReader()
+    if (!reader) throw new Error("Missing Gemini response stream")
+    const first = await reader.read()
+    if (first.done) throw new Error("Missing initial heartbeat")
+    expect(new TextDecoder().decode(first.value as Uint8Array)).toBe(
+      ": keepalive\n\n",
+    )
+    upstream.resolve(
+      Response.json({ error: { message: "Quota exceeded" } }, { status: 429 }),
+    )
+    const error = await reader.read()
+    if (error.done) throw new Error("Missing SSE error")
+    expect(new TextDecoder().decode(error.value as Uint8Array)).toContain(
+      '"code":429,"status":"RESOURCE_EXHAUSTED","message":"Quota exceeded"',
+    )
+    expect((await reader.read()).done).toBe(true)
+  } finally {
+    mock.mockRestore()
+  }
+})
+
+test("emits a deadline error when Copilot never sends headers", async () => {
+  const setTimer = globalThis.setTimeout
+  const timer = spyOn(globalThis, "setTimeout").mockImplementation(
+    Object.assign(
+      (callback: () => void, delay?: number) =>
+        setTimer(callback, delay === 120_000 ? 10 : delay),
+      { __promisify__: setTimer.__promisify__ },
+    ),
+  )
+  const mock = spyOn(globalThis, "fetch").mockImplementation(
+    Object.assign(
+      (_url: Parameters<typeof fetch>[0], init?: RequestInit) =>
+        new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener(
+            "abort",
+            () => reject(new Error("Timed out")),
+            { once: true },
+          )
+        }),
+      { preconnect: globalThis.fetch.preconnect },
+    ),
+  )
+  try {
+    const res = await request(
+      `${alias}:streamGenerateContent`,
+      { contents },
+      key,
+    )
+    expect(await res.text()).toContain(
+      '"code":504,"status":"DEADLINE_EXCEEDED"',
+    )
+  } finally {
+    mock.mockRestore()
+    timer.mockRestore()
+  }
+})
 
 test("preserves multi-turn text, filters client keys and sends exactly one limit", async () => {
   const calls: Array<unknown> = []

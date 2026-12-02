@@ -18,6 +18,7 @@ import { state } from "~/lib/state"
 import { isModelAllowed } from "~/middleware/auth"
 import {
   createChatCompletions,
+  type ChatCompletionsPayload,
   type UpstreamCaptureFn,
 } from "~/services/copilot/create-chat-completions"
 
@@ -45,9 +46,15 @@ const errorNames: Partial<Record<number, string>> = {
   403: "PERMISSION_DENIED",
   404: "NOT_FOUND",
   429: "RESOURCE_EXHAUSTED",
+  499: "CANCELLED",
   500: "INTERNAL",
   502: "UNAVAILABLE",
   503: "UNAVAILABLE",
+  504: "DEADLINE_EXCEEDED",
+}
+
+function geminiError(code: number, message: string) {
+  return { error: { code, status: errorNames[code] ?? "UNKNOWN", message } }
 }
 
 function errorResponse(
@@ -55,10 +62,7 @@ function errorResponse(
   code: ContentfulStatusCode,
   message: string,
 ) {
-  return c.json(
-    { error: { code, status: errorNames[code] ?? "UNKNOWN", message } },
-    code,
-  )
+  return c.json(geminiError(code, message), code)
 }
 
 function resolveGeminiAlias(c: GeminiContext, alias: string) {
@@ -144,71 +148,14 @@ async function generate(c: GeminiContext, model: string, stream: boolean) {
 
   const includeThoughts =
     input.data.generationConfig?.thinkingConfig?.includeThoughts
-  const started = performance.now()
-  const elapsed = () => Math.round(performance.now() - started)
-  const abort = new AbortController()
-  const signal = AbortSignal.any([c.req.raw.signal, abort.signal])
-  const progress: {
-    upstream_first_event_ms?: number
-    downstream_first_event_ms?: number
-    outcome?: "completed" | "downstream_cancelled" | "stream_error"
-  } = {}
-  if (stream)
-    c.set("trace_meta", { ...c.get("trace_meta"), gemini_stream: progress })
+  const payload = toChatPayload(model, input.data)
+  if (stream) return generateStream(c, payload, includeThoughts)
   const response = await createChatCompletions(
-    {
-      ...toChatPayload(model, input.data),
-      ...(stream ? { stream: true } : {}),
-    },
+    payload,
     c.get("trace_capture_upstream"),
-    stream ?
-      {
-        signal,
-        onFirstEvent: () => {
-          progress.upstream_first_event_ms = elapsed()
-        },
-      }
-    : undefined,
   )
-  if (Symbol.asyncIterator in response) {
-    return streamSSE(c, async (output) => {
-      output.onAbort(() => {
-        progress.outcome ??= "downstream_cancelled"
-        abort.abort()
-      })
-      await withKeepalive(output, async (touch) => {
-        try {
-          for await (const chunk of geminiStream(response, {
-            model,
-            onUsage: (usage) => c.set("usage", usage),
-            includeThoughts,
-          })) {
-            if (signal.aborted) break
-            progress.downstream_first_event_ms ??= elapsed()
-            await output.writeSSE({ data: JSON.stringify(chunk) })
-            touch()
-          }
-          progress.outcome ??=
-            signal.aborted ? "downstream_cancelled" : "completed"
-        } catch {
-          progress.outcome ??=
-            signal.aborted ? "downstream_cancelled" : "stream_error"
-          if (!signal.aborted)
-            await output.writeSSE({
-              data: JSON.stringify({
-                error: {
-                  code: 502,
-                  status: "UNAVAILABLE",
-                  message: "Invalid or incomplete Copilot stream",
-                },
-              }),
-            })
-        } finally {
-          abort.abort()
-        }
-      })
-    })
-  }
+  if (Symbol.asyncIterator in response)
+    return errorResponse(c, 502, "Copilot returned an unexpected stream")
   c.set("usage", readCopilotUsage(response))
   const body = toGeminiResponse(response, includeThoughts)
   if (!body)
@@ -216,19 +163,144 @@ async function generate(c: GeminiContext, model: string, stream: boolean) {
   return c.json(body)
 }
 
+type StreamFailure = NonNullable<TelemetryVar["stream_failure"]>
+
+function classifyStreamFailure(
+  error: unknown,
+  {
+    cancelled,
+    timedOut,
+    receivedHeaders,
+  }: {
+    cancelled: boolean
+    timedOut: boolean
+    receivedHeaders: boolean
+  },
+): StreamFailure {
+  if (cancelled) return { status: 499, tag: "client_aborted" }
+  if (timedOut) return { status: 504, tag: "upstream_header_timeout" }
+  if (error instanceof HTTPError)
+    return { status: error.response.status, tag: "upstream_http_error" }
+  return {
+    status: 502,
+    tag:
+      receivedHeaders ? "upstream_stream_error" : "upstream_connection_error",
+  }
+}
+
+function streamErrorMessage(error: unknown, failure: StreamFailure) {
+  if (error instanceof HTTPError) return upstreamErrorMessage(error)
+  if (failure.status === 504) return "Timed out waiting for Copilot response"
+  if (failure.tag === "upstream_connection_error")
+    return "Could not connect to Copilot"
+  return "Invalid or incomplete Copilot stream"
+}
+
+async function upstreamErrorMessage(error: HTTPError) {
+  const body = (await error.response.json().catch(() => undefined)) as
+    | { error?: { message?: unknown } }
+    | undefined
+  const message = body?.error?.message
+  return typeof message === "string" ? message : error.message
+}
+
+function generateStream(
+  c: GeminiContext,
+  payload: ChatCompletionsPayload,
+  includeThoughts?: boolean,
+) {
+  const started = performance.now()
+  const elapsed = () => Math.round(performance.now() - started)
+  const abort = new AbortController()
+  const signal = AbortSignal.any([c.req.raw.signal, abort.signal])
+  const progress: {
+    upstream_headers_ms?: number
+    upstream_first_event_ms?: number
+    downstream_first_event_ms?: number
+    outcome?: "completed" | "downstream_cancelled" | "stream_error"
+  } = {}
+  c.set("trace_meta", { ...c.get("trace_meta"), gemini_stream: progress })
+  return streamSSE(c, async (output) => {
+    // Use a separate timer for the header phase so it cannot kill a
+    // healthy stream that keeps producing events after two minutes.
+    const deadline = new AbortController()
+    const timer = setTimeout(() => deadline.abort(), 120_000)
+    const fetchSignal = AbortSignal.any([signal, deadline.signal])
+    output.onAbort(() => {
+      if (!progress.outcome) {
+        progress.outcome = "downstream_cancelled"
+        c.set("stream_failure", { status: 499, tag: "client_aborted" })
+      }
+      abort.abort()
+    })
+    await withKeepalive(output, async (touch) => {
+      try {
+        // A comment flushes HTTP headers on Bun without adding a fake
+        // Gemini candidate to the stream consumed by AGY.
+        const opening = output.write(": keepalive\n\n")
+        void opening.catch(() => {})
+        const response = await createChatCompletions(
+          { ...payload, stream: true },
+          c.get("trace_capture_upstream"),
+          {
+            signal: fetchSignal,
+            onHeaders: () => {
+              clearTimeout(timer)
+              progress.upstream_headers_ms = elapsed()
+            },
+            onFirstEvent: () => {
+              progress.upstream_first_event_ms = elapsed()
+            },
+          },
+        )
+        clearTimeout(timer)
+        if (!(Symbol.asyncIterator in response))
+          throw new Error("Copilot returned an unexpected response")
+        await opening
+        for await (const chunk of geminiStream(response, {
+          model: payload.model,
+          onUsage: (usage) => c.set("usage", usage),
+          includeThoughts,
+        })) {
+          if (signal.aborted) break
+          progress.downstream_first_event_ms ??= elapsed()
+          await output.writeSSE({ data: JSON.stringify(chunk) })
+          touch()
+        }
+        if (signal.aborted) throw signal.reason
+        Object.assign(progress, { outcome: "completed" })
+      } catch (error) {
+        const failure = classifyStreamFailure(error, {
+          cancelled: signal.aborted,
+          timedOut: deadline.signal.aborted,
+          receivedHeaders: progress.upstream_headers_ms !== undefined,
+        })
+        c.set("stream_failure", failure)
+        progress.outcome =
+          signal.aborted ? "downstream_cancelled" : "stream_error"
+        if (!signal.aborted) {
+          const message = await streamErrorMessage(error, failure)
+          await output.writeSSE({
+            data: JSON.stringify(geminiError(failure.status, message)),
+          })
+        }
+      } finally {
+        clearTimeout(timer)
+        abort.abort()
+      }
+    })
+  })
+}
+
 async function handleGeminiError(c: GeminiContext, error: unknown) {
   if (error instanceof GeminiTranslationError) {
     return errorResponse(c, 400, error.message)
   }
   if (error instanceof HTTPError) {
-    const body = (await error.response.json().catch(() => undefined)) as
-      | { error?: { message?: unknown } }
-      | undefined
-    const message = body?.error?.message
     return errorResponse(
       c,
       error.response.status as ContentfulStatusCode,
-      typeof message === "string" ? message : error.message,
+      await upstreamErrorMessage(error),
     )
   }
   consola.error("Gemini text request failed:", error)

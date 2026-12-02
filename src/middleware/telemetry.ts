@@ -55,6 +55,15 @@ export type TelemetryVar = KeyVar & {
   effective_model?: string
   /** Anthropic thinking level captured from the request body (D-014). */
   thinking_level?: string | null
+  stream_failure?: {
+    status: number
+    tag:
+      | "upstream_header_timeout"
+      | "upstream_http_error"
+      | "upstream_connection_error"
+      | "upstream_stream_error"
+      | "client_aborted"
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -271,6 +280,9 @@ function computeStatusAndError(
   c: Context<{ Variables: TelemetryVar }>,
   ctx: { threw: boolean; aborted?: boolean },
 ): { status: number; errorTag: string | null } {
+  const failure = c.get("stream_failure")
+  if (!ctx.threw && failure)
+    return { status: failure.status, errorTag: failure.tag }
   const status = ctx.threw ? 500 : c.res.status
   const errorTag =
     ctx.aborted && status < 400 ? "client_aborted" : statusToErrorTag(status)
@@ -452,11 +464,11 @@ function instrumentResponseOrInsert(
         consola.debug(
           `[telemetry] stream cancelled: ${String(reason ?? "client_disconnect")}`,
         )
-        fire({ aborted: true })
         // Best-effort upstream cancellation.
         sourceReader.cancel(reason).catch(() => {
           /* upstream already gone */
         })
+        fire({ aborted: true })
       },
     })
 
