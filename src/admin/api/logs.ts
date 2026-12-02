@@ -36,6 +36,8 @@ interface LogRow {
   upstream_model: string
   prompt_tokens: number | null
   completion_tokens: number | null
+  total_tokens: number | null
+  total_nano_aiu: number | null
   status: number
   latency_ms: number
   error: string | null
@@ -467,9 +469,7 @@ function scanTraceFile(
     if (delta < bestDelta) {
       bestDelta = delta
       closestTs = parsed.ts ?? null
-    }
-    if (delta <= 2000 && (!best || delta < bestDelta)) {
-      best = parsed
+      if (delta <= 2000) best = parsed
     }
   }
   return {
@@ -590,6 +590,12 @@ logsRoute.get("/:id/trace", (c) => {
   }
 
   if (best) {
+    if (c.req.query("download") === "1") {
+      return c.json(best, 200, {
+        "Content-Disposition": `attachment; filename="trace-${id}.json"`,
+        "Cache-Control": "no-store",
+      })
+    }
     return c.json({
       event,
       trace: best,

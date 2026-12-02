@@ -1,6 +1,6 @@
 {
   "version": "0.8.0",
-  "branch": "feat/agy-gemini-text",
-  "commit": "b0eb3c0",
-  "commit_time": "2026-12-01T22:09:16+08:00"
+  "branch": "fix/copilot-usage-accounting",
+  "commit": "3030ce6",
+  "commit_time": "2026-12-02T15:45:30+08:00"
 }

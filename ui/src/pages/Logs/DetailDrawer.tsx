@@ -13,6 +13,7 @@ import {
   parseBody,
   TraceLegStructured,
 } from "~/components/TraceStructured"
+import { formatCredits } from "~/lib/credits"
 
 import {
   extractErrorDetail,
@@ -83,7 +84,11 @@ export function DetailDrawer({ entry, onClose }: DetailDrawerProps) {
         className="h-full w-full max-w-3xl overflow-y-auto bg-tremor-background p-6 shadow-xl"
         onClick={(e) => e.stopPropagation()}
       >
-        <DrawerHeader entry={entry} onClose={onClose} />
+        <DrawerHeader
+          entry={entry}
+          canDownload={trace !== undefined}
+          onClose={onClose}
+        />
         <TabStrip tab={tab} setTab={setTab} noCapture={noCapture} />
         {tab === "summary" && (
           <SummaryTab
@@ -116,9 +121,11 @@ export function DetailDrawer({ entry, onClose }: DetailDrawerProps) {
 
 function DrawerHeader({
   entry,
+  canDownload,
   onClose,
 }: {
   entry: LogEntry
+  canDownload: boolean
   onClose: () => void
 }) {
   return (
@@ -126,13 +133,24 @@ function DrawerHeader({
       <h2 className="text-lg font-semibold text-tremor-content-strong">
         Event #{entry.id}
       </h2>
-      <button
-        onClick={onClose}
-        className="text-tremor-content-subtle hover:text-tremor-content-strong"
-        aria-label="Close"
-      >
-        ✕
-      </button>
+      <div className="flex items-center gap-4">
+        {canDownload && (
+          <a
+            href={`/admin/api/logs/${entry.id}/trace?download=1`}
+            className="text-sm font-medium text-tremor-brand-emphasis hover:underline"
+            download
+          >
+            Download trace
+          </a>
+        )}
+        <button
+          onClick={onClose}
+          className="text-tremor-content-subtle hover:text-tremor-content-strong"
+          aria-label="Close"
+        >
+          ✕
+        </button>
+      </div>
     </div>
   )
 }
@@ -302,7 +320,7 @@ function SummaryFields({
       </dd>
       <dt className="text-tremor-content-subtle">Latency</dt>
       <dd className="text-tremor-content-strong">{entry.latency_ms} ms</dd>
-      <dt className="text-tremor-content-subtle">Tokens p/c</dt>
+      <dt className="text-tremor-content-subtle">Input / output tokens</dt>
       <dd className="text-tremor-content-strong">
         {fmt(entry.prompt_tokens)}/{fmt(entry.completion_tokens)}
       </dd>
@@ -341,6 +359,10 @@ function SummaryFields({
 function OptionalTokenFields({ entry }: { entry: LogEntry }) {
   return (
     <>
+      <dt className="text-tremor-content-subtle">Total tokens</dt>
+      <dd>{fmt(entry.total_tokens)}</dd>
+      <dt className="text-tremor-content-subtle">AI Credits (reported)</dt>
+      <dd>{formatCredits(entry.total_nano_aiu)}</dd>
       {(entry.reasoning_tokens ?? 0) > 0 && (
         <>
           <dt className="text-tremor-content-subtle">Thinking tokens</dt>

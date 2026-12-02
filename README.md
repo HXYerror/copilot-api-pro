@@ -134,7 +134,7 @@ The Docker image includes:
 - Health check for container monitoring
 - Pinned base image version for reproducible builds
 
-## Antigravity CLI (Gemini text)
+## Antigravity CLI (Gemini)
 
 In the proxy's Models settings, add an enabled alias named `gemini-4-carbon`
 pointing to the upstream `gemini-4-carbon` model, if it is available for your
@@ -147,11 +147,26 @@ agy --settings '{"modelProvider":"gemini"}' --model gemini-4-carbon \
   --mode plan --print "Reply with AGY_PROXY_OK only. Do not call tools."
 ```
 
-The proxy serves Gemini's `generateContent` JSON and `streamGenerateContent`
-SSE endpoints under `/v1beta/models/`. The latter emits one buffered completion
-event. Text history is supported; tool execution, multimodal parts and Gemini
-thinking controls are not translated. Use the `x-goog-api-key` header (as
-`agy` does) or a Bearer token; URL query keys are not accepted.
+The proxy serves Gemini's `generateContent` JSON and incremental
+`streamGenerateContent` SSE endpoints under `/v1beta/models/`. Text history,
+inline image input, and client-side function declarations/calls/results are
+translated to Copilot Chat Completions. Tool execution stays with the client.
+Use the `x-goog-api-key` header (as `agy` does) or a Bearer token; URL query
+keys are not accepted.
+
+Use the Gemini-native route for AGY tool results containing images. An image
+path or MIME-type description without bytes cannot be translated. The bridge
+does not download media URLs or provide Google-hosted tools, cached-content
+resources, or native thinking controls. Explicit model aliases are not
+silently redirected, including aliases used for AGY's auxiliary requests.
+
+## Usage and AI Credits
+
+Logs show total input and output tokens; cache and reasoning counts are
+breakdowns, not additional tokens. Reported AI Credits are the upstream
+`copilot_usage.total_nano_aiu` divided by one billion. Missing cost is shown
+as unknown, and the 24-hour total sums only reported calls. It is not the
+account's GitHub bill. Historical events are not recalculated.
 
 ## Using with npx
 

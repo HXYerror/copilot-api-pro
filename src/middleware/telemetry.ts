@@ -29,6 +29,7 @@ export interface TelemetryUsage {
   prompt_tokens?: number
   completion_tokens?: number
   total_tokens?: number
+  total_nano_aiu?: number
   /**
    * Copilot-reported cache hit tokens.  Sourced from
    * `copilot_usage.token_details[token_type=cache_read]` when present,
@@ -37,7 +38,7 @@ export interface TelemetryUsage {
   cache_read_tokens?: number
   /** Copilot-reported cache write tokens (cache_creation). */
   cache_creation_tokens?: number
-  /** Reasoning tokens (only OpenAI /responses). */
+  /** Reasoning subset of output, when reported by upstream. */
   reasoning_tokens?: number
 }
 
@@ -282,6 +283,8 @@ function extractUsageCounts(usage: TelemetryUsage | undefined): {
   cache_read_tokens: number | null
   cache_creation_tokens: number | null
   reasoning_tokens: number | null
+  total_tokens: number | null
+  total_nano_aiu: number | null
   usage_unknown: number
 } {
   const promptTokens = usage?.prompt_tokens ?? null
@@ -292,7 +295,15 @@ function extractUsageCounts(usage: TelemetryUsage | undefined): {
     cache_read_tokens: usage?.cache_read_tokens ?? null,
     cache_creation_tokens: usage?.cache_creation_tokens ?? null,
     reasoning_tokens: usage?.reasoning_tokens ?? null,
+    ...extractUsageTotals(usage),
     usage_unknown: promptTokens === null && completionTokens === null ? 1 : 0,
+  }
+}
+
+function extractUsageTotals(usage: TelemetryUsage | undefined) {
+  return {
+    total_tokens: usage?.total_tokens ?? null,
+    total_nano_aiu: usage?.total_nano_aiu ?? null,
   }
 }
 

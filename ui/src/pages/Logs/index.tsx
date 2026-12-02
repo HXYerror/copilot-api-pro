@@ -168,6 +168,8 @@ function useDeepLinkSelection(
           cache_read_tokens: null,
           cache_creation_tokens: null,
           reasoning_tokens: null,
+          total_tokens: null,
+          total_nano_aiu: null,
         }
         setSelected(stub)
         searchParams.delete("event")
@@ -409,7 +411,7 @@ function LogsTableCard({
               <th className="px-4 py-2">Thinking</th>
               <th className="px-4 py-2">Status</th>
               <th className="px-4 py-2">Latency</th>
-              <th className="px-4 py-2">Tokens (p/c)</th>
+              <th className="px-4 py-2">Tokens (in/out)</th>
               <th className="px-4 py-2">Error</th>
             </tr>
           </thead>

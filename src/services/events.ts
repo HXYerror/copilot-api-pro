@@ -42,9 +42,10 @@ export interface EventRow {
   cache_read_tokens: number | null
   /** Copilot cache_write tokens (prompt-cache creations). */
   cache_creation_tokens: number | null
-  /** Reasoning/thinking tokens (output_tokens_details.reasoning_tokens).
-   *  Only OpenAI /responses exposes this; Anthropic stays NULL. */
+  /** Reasoning subset of output, when reported by upstream. */
   reasoning_tokens: number | null
+  total_tokens: number | null
+  total_nano_aiu: number | null
 }
 
 /** Insert-shape: callers don't supply `id` (auto-increment). */
@@ -63,6 +64,8 @@ export interface NewEvent {
   cache_read_tokens: number | null
   cache_creation_tokens: number | null
   reasoning_tokens: number | null
+  total_tokens?: number | null
+  total_nano_aiu?: number | null
 }
 
 // ---------------------------------------------------------------------------
@@ -81,8 +84,8 @@ export function recordEvent(row: NewEvent): void {
           prompt_tokens, completion_tokens,
           status, latency_ms, error, usage_unknown,
           thinking_level, cache_read_tokens, cache_creation_tokens,
-          reasoning_tokens)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          reasoning_tokens, total_tokens, total_nano_aiu)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       [
         row.ts,
         row.key_id,
@@ -98,6 +101,8 @@ export function recordEvent(row: NewEvent): void {
         row.cache_read_tokens,
         row.cache_creation_tokens,
         row.reasoning_tokens,
+        row.total_tokens ?? null,
+        row.total_nano_aiu ?? null,
       ],
     )
   } catch (err) {

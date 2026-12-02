@@ -1,4 +1,3 @@
-import { readCopilotUsage, type NormalisedUsage } from "~/lib/copilot-usage"
 import { type ChatCompletionChunk } from "~/services/copilot/create-chat-completions"
 
 import {
@@ -6,78 +5,6 @@ import {
   type AnthropicStreamState,
 } from "./anthropic-types"
 import { mapOpenAIStopReasonToAnthropic } from "./utils"
-
-/**
- * Telemetry helper (issue #34): inspect a parsed Anthropic stream event and
- * stash any usage figures it carries on the Hono context for the telemetry
- * middleware.
- *
- * Preference order:
- *   1. Copilot's `copilot_usage.token_details` if the event carries it
- *      (Copilot embeds this on `message_delta` events alongside the native
- *      anthropic `usage` block). This gives us the canonical input /
- *      output / cache_read / cache_write counts.
- *   2. Native Anthropic `usage.input_tokens` / `usage.output_tokens` as
- *      captured by previous versions.
- *
- * Returns the updated `(input, output)` pair so the caller can keep its
- * own running state without re-reading the event.
- */
-export function stashAnthropicUsage(
-  c: {
-    set: (k: "usage", v: NormalisedUsage) => void
-  },
-  parsed: AnthropicStreamEventData,
-  prev: [number | undefined, number | undefined],
-): [number | undefined, number | undefined] {
-  let [input, output] = prev
-
-  // First try copilot_usage (preferred — same shape across all 3 routes).
-  // We rebuild a tiny envelope so readCopilotUsage can do its thing.
-  const fromCopilot = readCopilotUsage(parsed as unknown)
-  if (
-    fromCopilot.prompt_tokens !== undefined
-    || fromCopilot.completion_tokens !== undefined
-    || fromCopilot.cache_read_tokens !== undefined
-    || fromCopilot.cache_creation_tokens !== undefined
-  ) {
-    if (fromCopilot.prompt_tokens !== undefined) {
-      input = fromCopilot.prompt_tokens
-    }
-    if (fromCopilot.completion_tokens !== undefined) {
-      output = fromCopilot.completion_tokens
-    }
-    c.set("usage", fromCopilot)
-    return [input, output]
-  }
-
-  // Fallback: native anthropic usage on message_start / message_delta.
-  // Both fields are defensively optional-chained — a malformed upstream
-  // event (or a future shape change) must not crash the stream.
-  if (parsed.type === "message_start") {
-    const m = parsed.message
-    const usage = m?.usage
-    if (typeof usage?.input_tokens === "number") {
-      input = usage.input_tokens
-    }
-    if (typeof usage?.output_tokens === "number") {
-      output = usage.output_tokens
-    }
-  } else if (parsed.type === "message_delta") {
-    const u = parsed.usage
-    if (u) {
-      if (typeof u.input_tokens === "number") input = u.input_tokens
-      if (typeof u.output_tokens === "number") output = u.output_tokens
-    }
-  }
-  if (input !== undefined || output !== undefined) {
-    c.set("usage", {
-      prompt_tokens: input,
-      completion_tokens: output,
-    })
-  }
-  return [input, output]
-}
 
 function isToolBlockOpen(state: AnthropicStreamState): boolean {
   if (!state.contentBlockOpen) {

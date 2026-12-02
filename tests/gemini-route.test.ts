@@ -68,7 +68,7 @@ function request(operation: string, body: unknown, apiKey?: string) {
   })
 }
 
-describe("Gemini text API", () => {
+describe("Gemini API", () => {
   test("requires a proxy key and ignores query credentials", async () => {
     const operation = `${alias}:generateContent?key=${key}`
     expect((await request(operation, { contents })).status).toBe(401)
@@ -88,7 +88,7 @@ describe("Gemini text API", () => {
     }
   })
 
-  test("rejects tool execution and non-text content", async () => {
+  test("rejects forced tool calls without declarations and malformed media", async () => {
     const operation = `${alias}:generateContent`
     const requiredTool = {
       contents,
@@ -109,12 +109,22 @@ describe("Gemini text API", () => {
       if (typeof body !== "string") throw new Error("Missing body")
       expect(new Headers(init?.headers).get("x-goog-api-key")).toBeNull()
       calls.push(JSON.parse(body) as unknown)
-      return Promise.resolve(
-        Response.json({
+      const event = (value: unknown) => `data: ${JSON.stringify(value)}\n\n`
+      const sse = [
+        event({ model, choices: [{ delta: { content: "an" } }] }),
+        event({
           model,
-          choices: [{ finish_reason: "stop", message: { content: "answer" } }],
+          choices: [{ delta: { content: "swer" }, finish_reason: "stop" }],
+        }),
+        event({
+          model,
+          choices: [],
           usage: { prompt_tokens: 9, completion_tokens: 1, total_tokens: 10 },
         }),
+        "data: [DONE]\n\n",
+      ].join("")
+      return Promise.resolve(
+        new Response(sse, { headers: { "content-type": "text/event-stream" } }),
       )
     }
     const mock = spyOn(globalThis, "fetch").mockImplementation(
@@ -132,7 +142,7 @@ describe("Gemini text API", () => {
           maxOutputTokens: 512,
           thinkingConfig: { thinkingLevel: "MEDIUM" },
         },
-        tools: [{ functionDeclarations: [{ name: "unforwarded" }] }],
+        tools: [{ functionDeclarations: [{ name: "read_file" }] }],
       }
       const response = await request(
         `${alias}:streamGenerateContent?alt=sse`,
@@ -143,7 +153,10 @@ describe("Gemini text API", () => {
       expect(response.headers.get("content-type")).toContain(
         "text/event-stream",
       )
-      expect(await response.text()).toContain('"parts":[{"text":"answer"}]')
+      const body = await response.text()
+      expect(body).toContain('"parts":[{"text":"an"}]')
+      expect(body).toContain('"parts":[{"text":"swer"}]')
+      expect(body).toContain('"totalTokenCount":10')
       expect(calls).toEqual([
         {
           model,
@@ -154,10 +167,169 @@ describe("Gemini text API", () => {
             { role: "user", content: "hello" },
           ],
           max_tokens: 512,
+          stream: true,
+          stream_options: { include_usage: true },
+          tools: [
+            {
+              type: "function",
+              function: {
+                name: "read_file",
+                parameters: { type: "object", properties: {} },
+              },
+            },
+          ],
         },
       ])
     } finally {
       mock.mockRestore()
     }
   })
+})
+
+test("assembles split tools, accepts AGY's model-role tool result and lifts tool images", async () => {
+  const png = { inlineData: { mimeType: "image/png", data: "YWJjZA==" } }
+  const calls: Array<unknown> = []
+  const upstream = (_url: Parameters<typeof fetch>[0], init?: RequestInit) => {
+    calls.push({
+      body:
+        typeof init?.body === "string" ?
+          (JSON.parse(init.body) as unknown)
+        : undefined,
+      vision: new Headers(init?.headers).get("copilot-vision-request"),
+    })
+    if (calls.length === 1) {
+      const events = [
+        {
+          delta: {
+            tool_calls: [
+              {
+                index: 0,
+                id: "call_1",
+                function: { name: "read_file", arguments: '{"path":' },
+              },
+            ],
+          },
+        },
+        {
+          delta: {
+            tool_calls: [{ index: 0, function: { arguments: '"a.png"}' } }],
+          },
+          finish_reason: "tool_calls",
+        },
+      ]
+      return Promise.resolve(
+        new Response(
+          events
+            .map(
+              (choice) =>
+                `data: ${JSON.stringify({ model, choices: [choice] })}\n\n`,
+            )
+            .join("") + "data: [DONE]\n\n",
+        ),
+      )
+    }
+    return Promise.resolve(
+      Response.json({
+        model,
+        choices: [{ finish_reason: "stop", message: { content: "blue" } }],
+      }),
+    )
+  }
+  const mock = spyOn(globalThis, "fetch").mockImplementation(
+    Object.assign(upstream, { preconnect: globalThis.fetch.preconnect }),
+  )
+  try {
+    const tools = [
+      {
+        functionDeclarations: [
+          {
+            name: "read_file",
+            parameters: {
+              type: "OBJECT",
+              properties: { path: { type: "STRING" } },
+              propertyOrdering: ["path"],
+            },
+          },
+        ],
+      },
+    ]
+    const first = await request(
+      `${alias}:streamGenerateContent`,
+      { contents, tools },
+      key,
+    )
+    const part = {
+      functionCall: {
+        id: "call_1",
+        name: "read_file",
+        args: { path: "a.png" },
+      },
+    }
+    expect(await first.text()).toContain(JSON.stringify(part))
+    const result = await request(
+      `${alias}:generateContent`,
+      {
+        tools,
+        contents: [
+          ...contents,
+          { role: "model", parts: [part] },
+          {
+            role: "model",
+            parts: [
+              {
+                functionResponse: {
+                  id: "call_1",
+                  name: "read_file",
+                  response: { output: "image" },
+                  parts: [png],
+                },
+              },
+            ],
+          },
+        ],
+      },
+      key,
+    )
+    expect(result.status).toBe(200)
+    expect(calls[0]).toMatchObject({
+      body: {
+        tools: [
+          {
+            function: {
+              parameters: {
+                type: "object",
+                properties: { path: { type: "string" } },
+              },
+            },
+          },
+        ],
+      },
+    })
+    expect(calls[1]).toMatchObject({
+      vision: "true",
+      body: {
+        messages: [
+          { role: "user", content: "hello" },
+          { role: "assistant", tool_calls: [{ id: "call_1" }] },
+          {
+            role: "tool",
+            tool_call_id: "call_1",
+            content: '{"output":"image"}',
+          },
+          {
+            role: "user",
+            content: [
+              { type: "text" },
+              {
+                type: "image_url",
+                image_url: { url: "data:image/png;base64,YWJjZA==" },
+              },
+            ],
+          },
+        ],
+      },
+    })
+  } finally {
+    mock.mockRestore()
+  }
 })

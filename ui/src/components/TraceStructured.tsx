@@ -22,6 +22,8 @@
 import { Badge, Text } from "@tremor/react"
 import { useMemo, useState } from "react"
 
+import { readCopilotUsage } from "../../../src/lib/copilot-usage"
+import { formatCredits } from "../lib/credits"
 import { aggregateSse } from "./sse-aggregator"
 
 // ---------------------------------------------------------------------------
@@ -134,10 +136,9 @@ export interface KeyMetrics {
    * present (Copilot's Anthropic endpoint encrypts the reasoning).  Lets
    * the KpiBar say "1 blk (encrypted)" instead of "1 blk · 0 ch". */
   thinking_encrypted?: number
-  /** OpenAI /responses-only: `usage.output_tokens_details.reasoning_tokens`.
-   * Subset of `output_tokens` spent on internal reasoning. Anthropic
-   * doesn't expose this — stays undefined for Claude. */
+  /** Reasoning subset of the output, when reported by upstream. */
   reasoning_tokens?: number
+  total_nano_aiu?: number
 }
 
 function asNumber(v: unknown): number | undefined {
@@ -250,72 +251,13 @@ function extractResponseMetrics(response: unknown): KeyMetrics {
   const r = response as Record<string, unknown>
   const out: KeyMetrics = {}
 
-  // **Primary source**: `copilot_usage.token_details` — Copilot stamps every
-  // response (all 3 routes: /v1/messages, /v1/chat/completions, /v1/responses)
-  // with a uniform array of { token_type, token_count }. Token types we've
-  // observed: input / output / cache_read / cache_write. Reading from here
-  // gives us a consistent view regardless of upstream API format.
-  const copilot = r["copilot_usage"] as
-    | { token_details?: Array<{ token_type?: string; token_count?: number }> }
-    | undefined
-  if (copilot && Array.isArray(copilot.token_details)) {
-    for (const td of copilot.token_details) {
-      const n = asNumber(td.token_count)
-      if (n === undefined) continue
-      switch (td.token_type) {
-        case "input": {
-          out.input_tokens = n
-          break
-        }
-        case "output": {
-          out.output_tokens = n
-          break
-        }
-        case "cache_read": {
-          out.cache_read_tokens = n
-          break
-        }
-        case "cache_write": {
-          out.cache_creation_tokens = n
-          break
-        }
-        // Forward-compat: future token_types (e.g. thinking) fall through
-        // silently — they'll surface in the Raw JSON tab until we surface
-        // them here.
-      }
-    }
-  }
-
-  // Fallback: when copilot_usage isn't present (direct API, mock responses,
-  // older proxies), fall back to the native shape. Anthropic uses
-  // `usage.input_tokens` / `usage.output_tokens`; OpenAI uses
-  // `usage.prompt_tokens` / `usage.completion_tokens`.
-  const usage = r["usage"] as Record<string, unknown> | undefined
-  if (usage) {
-    if (out.input_tokens === undefined) {
-      out.input_tokens =
-        asNumber(usage["input_tokens"]) ?? asNumber(usage["prompt_tokens"])
-    }
-    if (out.output_tokens === undefined) {
-      out.output_tokens =
-        asNumber(usage["output_tokens"]) ?? asNumber(usage["completion_tokens"])
-    }
-    if (out.cache_read_tokens === undefined) {
-      out.cache_read_tokens =
-        asNumber(usage["cache_read_input_tokens"])
-        ?? asNumber(usage["cache_read_tokens"])
-    }
-    if (out.cache_creation_tokens === undefined) {
-      out.cache_creation_tokens =
-        asNumber(usage["cache_creation_input_tokens"])
-        ?? asNumber(usage["cache_creation_tokens"])
-    }
-    // OpenAI /responses surfaces reasoning tokens here. Anthropic doesn't.
-    const otd = usage["output_tokens_details"] as
-      | { reasoning_tokens?: number }
-      | undefined
-    out.reasoning_tokens = asNumber(otd?.reasoning_tokens)
-  }
+  const usage = readCopilotUsage(response)
+  out.input_tokens = usage.prompt_tokens
+  out.output_tokens = usage.completion_tokens
+  out.cache_read_tokens = usage.cache_read_tokens
+  out.cache_creation_tokens = usage.cache_creation_tokens
+  out.reasoning_tokens = usage.reasoning_tokens
+  out.total_nano_aiu = usage.total_nano_aiu
 
   out.stop_reason = asString(r["stop_reason"])
   if (!out.stop_reason && Array.isArray(r["choices"])) {
@@ -383,6 +325,9 @@ export function KpiBar({ metrics }: KpiBarProps) {
   }
   if (metrics.output_tokens !== undefined) {
     cells.push(["Output", NUM.format(metrics.output_tokens), "cyan"])
+  }
+  if (metrics.total_nano_aiu !== undefined) {
+    cells.push(["AI Credits", formatCredits(metrics.total_nano_aiu), "slate"])
   }
   if (metrics.cache_read_tokens !== undefined) {
     cells.push(["Cache hit", NUM.format(metrics.cache_read_tokens), "emerald"])

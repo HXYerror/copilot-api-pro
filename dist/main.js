@@ -1976,8 +1976,8 @@ function scanTraceFile(filePath, eventKeyId, eventTs) {
 		if (delta < bestDelta) {
 			bestDelta = delta;
 			closestTs = parsed.ts ?? null;
+			if (delta <= 2e3) best = parsed;
 		}
-		if (delta <= 2e3 && (!best || delta < bestDelta)) best = parsed;
 	}
 	return {
 		best,
@@ -2039,12 +2039,18 @@ logsRoute.get("/:id/trace", (c) => {
 		file_exists: fileExists,
 		...scanDiag
 	};
-	if (best) return c.json({
-		event,
-		trace: best,
-		file: `traces-${dateStr}.jsonl`,
-		diagnostics
-	});
+	if (best) {
+		if (c.req.query("download") === "1") return c.json(best, 200, {
+			"Content-Disposition": `attachment; filename="trace-${id}.json"`,
+			"Cache-Control": "no-store"
+		});
+		return c.json({
+			event,
+			trace: best,
+			file: `traces-${dateStr}.jsonl`,
+			diagnostics
+		});
+	}
 	return c.json({
 		error: "no_capture",
 		reason: diagnosticsToReason(diagnostics, keyDiag),
@@ -2343,6 +2349,7 @@ overviewRoute.get("/", (c) => {
          COUNT(*)                                        AS total_requests,
          SUM(prompt_tokens)                              AS total_prompt,
          SUM(completion_tokens)                          AS total_completion,
+         SUM(total_nano_aiu)                              AS total_nano_aiu,
          SUM(CASE WHEN status >= 400 THEN 1 ELSE 0 END)  AS errors
        FROM events
        WHERE ts >= ?`).get(since);
@@ -2361,6 +2368,7 @@ overviewRoute.get("/", (c) => {
 		total_requests_24h: totalReq,
 		total_prompt_tokens_24h: agg?.total_prompt ?? 0,
 		total_completion_tokens_24h: agg?.total_completion ?? 0,
+		reported_nano_aiu_24h: agg?.total_nano_aiu ?? null,
 		errors_24h: errors,
 		error_rate_24h: totalReq > 0 ? errors / totalReq : 0,
 		p95_latency_ms_24h: p95_24h,
@@ -5061,14 +5069,17 @@ tracesApp.get("/:filename", (c) => {
 		return c.text("Bad Request", 400);
 	}
 	let resolved;
+	let resolvedBase;
 	try {
+		resolvedBase = fs$1.realpathSync.native(base);
 		resolved = fs$1.realpathSync.native(fullPath);
+		if (!fs$1.statSync(resolved).isFile()) return c.text("Not Found", 404);
 	} catch (err) {
 		if (err.code === "ENOENT") return c.text("Not Found", 404);
 		consola.warn(`[admin/traces] realpath failed for ${filename}: ${String(err)}`);
 		return c.text("Bad Request", 400);
 	}
-	if (!resolved.startsWith(baseWithSep)) {
+	if (path.dirname(resolved) !== resolvedBase) {
 		consola.warn(`[admin/traces] rejected symlink escape: ${filename} → ${resolved}`);
 		return c.text("Bad Request", 400);
 	}
@@ -5729,8 +5740,8 @@ function recordEvent(row) {
           prompt_tokens, completion_tokens,
           status, latency_ms, error, usage_unknown,
           thinking_level, cache_read_tokens, cache_creation_tokens,
-          reasoning_tokens)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, [
+          reasoning_tokens, total_tokens, total_nano_aiu)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, [
 			row.ts,
 			row.key_id,
 			row.model,
@@ -5744,7 +5755,9 @@ function recordEvent(row) {
 			row.thinking_level,
 			row.cache_read_tokens,
 			row.cache_creation_tokens,
-			row.reasoning_tokens
+			row.reasoning_tokens,
+			row.total_tokens ?? null,
+			row.total_nano_aiu ?? null
 		]);
 	} catch (err) {
 		consola.error(`[telemetry] recordEvent failed (continuing): ${String(err)}`);
@@ -5904,7 +5917,14 @@ function extractUsageCounts(usage) {
 		cache_read_tokens: usage?.cache_read_tokens ?? null,
 		cache_creation_tokens: usage?.cache_creation_tokens ?? null,
 		reasoning_tokens: usage?.reasoning_tokens ?? null,
+		...extractUsageTotals(usage),
 		usage_unknown: promptTokens === null && completionTokens === null ? 1 : 0
+	};
+}
+function extractUsageTotals(usage) {
+	return {
+		total_tokens: usage?.total_tokens ?? null,
+		total_nano_aiu: usage?.total_nano_aiu ?? null
 	};
 }
 function safeInsertEvent(c, ctx) {
@@ -6515,45 +6535,109 @@ const awaitApproval = async () => {
 
 //#endregion
 //#region src/lib/copilot-usage.ts
-/**
-* Read normalised token counts from an upstream response object. Returns
-* an object where every field is optional; callers should `?? undefined`
-* when stashing on `c.var.usage` (telemetry middleware tolerates absent
-* fields and records usage_unknown=1 in that case).
-*/
-function readCopilotUsage(response) {
-	if (!response || typeof response !== "object") return {};
-	const r = response;
-	const out = {};
-	const details = r.copilot_usage?.token_details;
-	if (Array.isArray(details)) for (const td of details) {
-		if (typeof td.token_count !== "number") continue;
-		switch (td.token_type) {
-			case "input":
-				out.prompt_tokens = td.token_count;
-				break;
-			case "output":
-				out.completion_tokens = td.token_count;
-				break;
-			case "cache_read":
-				out.cache_read_tokens = td.token_count;
-				break;
-			case "cache_write":
-				out.cache_creation_tokens = td.token_count;
-				break;
+function object$1(value) {
+	return value && typeof value === "object" ? value : {};
+}
+function count(value) {
+	return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : void 0;
+}
+const fields = [
+	"input",
+	"output",
+	"cache_read",
+	"cache_write"
+];
+function billedTokens(details) {
+	const counts = {};
+	if (!Array.isArray(details)) return counts;
+	for (const raw of details) {
+		const item = object$1(raw);
+		const field = fields.find((name) => name === item.token_type);
+		const tokens = count(item.token_count);
+		if (field && tokens !== void 0) counts[field] = (counts[field] ?? 0) + tokens;
+	}
+	return counts;
+}
+function knownFields(usage) {
+	return Object.fromEntries(Object.entries(usage).filter(([, value]) => value !== void 0));
+}
+function readInput(native, buckets, anthropic) {
+	const inputDetails = object$1(native.prompt_tokens_details ?? native.input_tokens_details);
+	const read = buckets.cache_read ?? count(native.cache_read_input_tokens ?? native.cache_read_tokens ?? inputDetails.cached_tokens);
+	const write = buckets.cache_write ?? count(native.cache_creation_input_tokens ?? native.cache_creation_tokens ?? inputDetails.cache_creation_input_tokens);
+	const isAnthropic = anthropic || "cache_read_input_tokens" in native || "cache_creation_input_tokens" in native;
+	const nativeInput = count(native.prompt_tokens ?? native.input_tokens);
+	const uncached = isAnthropic ? nativeInput ?? buckets.input : buckets.input;
+	return {
+		input: !isAnthropic && nativeInput !== void 0 ? nativeInput : addInputBuckets(uncached, read, write),
+		read,
+		write
+	};
+}
+function addInputBuckets(uncached, read, write) {
+	if (uncached === void 0) return void 0;
+	return uncached + (read ?? 0) + (write ?? 0);
+}
+/** Separate context totals from Copilot's mutually exclusive billing buckets. */
+function readCopilotUsage(response, protocol) {
+	const envelope = object$1(response);
+	const native = object$1(envelope.usage);
+	const copilot = object$1(envelope.copilot_usage);
+	const buckets = billedTokens(copilot.token_details);
+	const { input, read, write } = readInput(native, buckets, protocol === "anthropic" || envelope.type === "message");
+	const outputDetails = object$1(native.completion_tokens_details ?? native.output_tokens_details);
+	const output = count(native.completion_tokens ?? native.output_tokens) ?? buckets.output;
+	return knownFields({
+		prompt_tokens: input,
+		completion_tokens: output,
+		total_tokens: count(native.total_tokens) ?? (input !== void 0 && output !== void 0 ? input + output : void 0),
+		cache_read_tokens: read,
+		cache_creation_tokens: write,
+		reasoning_tokens: count(native.reasoning_tokens ?? outputDetails.reasoning_tokens ?? outputDetails.thinking_tokens),
+		total_nano_aiu: count(copilot.total_nano_aiu)
+	});
+}
+/** SSE usage is a snapshot, not an increment. A partial event must not erase known fields. */
+function mergeUsageSnapshot(previous, next) {
+	const merged = {
+		...previous,
+		...next
+	};
+	if (next.total_tokens === void 0 && (next.prompt_tokens !== void 0 || next.completion_tokens !== void 0) && merged.prompt_tokens !== void 0 && merged.completion_tokens !== void 0) merged.total_tokens = merged.prompt_tokens + merged.completion_tokens;
+	return merged;
+}
+function readChatChunkUsage(event) {
+	const usage = readCopilotUsage(event);
+	const choices = object$1(event).choices;
+	if (Array.isArray(choices) && choices.length > 0 && Object.values(usage).every((value) => value === 0)) return {};
+	return usage;
+}
+/** Anthropic reports cumulative input/cache counters across start and delta. */
+function collectAnthropicUsage(event, snapshot) {
+	const data = object$1(event);
+	const message = object$1(data.message);
+	const usage = object$1(message.usage ?? data.usage);
+	const billing = object$1(message.copilot_usage ?? data.copilot_usage);
+	Object.assign(snapshot, usage);
+	if (Object.keys(usage).length === 0 && Object.keys(billing).length === 0) return {};
+	return readCopilotUsage({
+		usage: snapshot,
+		copilot_usage: billing
+	}, "anthropic");
+}
+/** Responses usage is nested in terminal SSE events, with billing possibly on the envelope. */
+function readResponsesEventUsage(event, eventType) {
+	const data = object$1(event);
+	const type = eventType || data.type;
+	if (type !== "response.completed" && type !== "response.incomplete" && type !== "response.failed") return {};
+	const response = object$1(data.response);
+	return readCopilotUsage({
+		usage: response.usage ?? data.usage,
+		copilot_usage: {
+			...object$1(data.copilot_usage),
+			...object$1(response.copilot_usage)
 		}
-	}
-	const native = r.usage;
-	if (native) {
-		out.prompt_tokens = out.prompt_tokens ?? native.input_tokens ?? native.prompt_tokens;
-		out.completion_tokens = out.completion_tokens ?? native.output_tokens ?? native.completion_tokens;
-		out.total_tokens = out.total_tokens ?? native.total_tokens;
-		out.cache_read_tokens = out.cache_read_tokens ?? native.cache_read_input_tokens ?? native.cache_read_tokens;
-		out.cache_creation_tokens = out.cache_creation_tokens ?? native.cache_creation_input_tokens ?? native.cache_creation_tokens;
-		out.reasoning_tokens = out.reasoning_tokens ?? native.output_tokens_details?.reasoning_tokens ?? native.output_tokens_details?.thinking_tokens;
-	}
-	if (out.total_tokens === void 0 && out.prompt_tokens !== void 0 && out.completion_tokens !== void 0) out.total_tokens = out.prompt_tokens + out.completion_tokens;
-	return out;
+	});
 }
 
 //#endregion
@@ -7037,8 +7121,8 @@ function maybeStashUsageFromChunk(c, chunk) {
 		return;
 	}
 	if (typeof parsed !== "object" || parsed === null) return;
-	const u = readCopilotUsage(parsed);
-	if (u.prompt_tokens !== void 0 || u.completion_tokens !== void 0 || u.cache_read_tokens !== void 0 || u.cache_creation_tokens !== void 0) c.set("usage", u);
+	const u = readChatChunkUsage(parsed);
+	if (Object.keys(u).length > 0) c.set("usage", mergeUsageSnapshot(c.get("usage"), u));
 }
 /**
 * Rewrite the `model` field in a single SSE chunk's `data` payload, and
@@ -7113,82 +7197,333 @@ embeddingRoutes.post("/", async (c) => {
 
 //#endregion
 //#region src/routes/gemini/translation.ts
-const part = z.strictObject({
-	text: z.string(),
-	thought: z.boolean().optional(),
-	thoughtSignature: z.string().optional()
+const object = z.record(z.string(), z.unknown());
+const image = z.strictObject({
+	mimeType: z.enum([
+		"image/png",
+		"image/jpeg",
+		"image/webp",
+		"image/gif"
+	]),
+	data: z.base64()
 });
+const part = z.union([
+	z.strictObject({
+		text: z.string(),
+		thought: z.boolean().optional(),
+		thoughtSignature: z.string().optional()
+	}),
+	z.strictObject({ inlineData: image }),
+	z.strictObject({
+		functionCall: z.object({
+			id: z.string().optional(),
+			name: z.string(),
+			args: object.optional()
+		}),
+		thoughtSignature: z.string().optional()
+	}),
+	z.strictObject({ functionResponse: z.object({
+		id: z.string().optional(),
+		name: z.string(),
+		response: object,
+		parts: z.array(z.strictObject({ inlineData: image })).optional()
+	}) })
+]);
 const content = z.object({
 	role: z.enum(["user", "model"]).optional(),
 	parts: z.array(part).min(1)
 });
-const geminiTextRequest = z.object({
+const declaration = z.object({
+	name: z.string().min(1),
+	description: z.string().optional(),
+	parameters: object.optional(),
+	parametersJsonSchema: object.optional()
+});
+const geminiRequest = z.object({
 	contents: z.array(content).min(1),
-	systemInstruction: content.optional(),
+	systemInstruction: z.object({ parts: z.array(z.object({ text: z.string() })).min(1) }).optional(),
 	generationConfig: z.object({
 		maxOutputTokens: z.number().int().positive().optional(),
 		temperature: z.number().optional(),
 		topP: z.number().optional(),
 		stopSequences: z.array(z.string()).optional(),
 		candidateCount: z.literal(1).optional(),
-		responseMimeType: z.literal("text/plain").optional()
+		responseMimeType: z.enum(["text/plain", "application/json"]).optional(),
+		responseSchema: z.never().optional(),
+		responseJsonSchema: z.never().optional()
 	}).optional(),
-	toolConfig: z.object({ functionCallingConfig: z.object({ mode: z.enum([
-		"AUTO",
-		"NONE",
-		"MODE_UNSPECIFIED"
-	]).optional() }).optional() }).optional(),
+	tools: z.array(z.looseObject({ functionDeclarations: z.array(declaration).optional() })).optional(),
+	toolConfig: z.object({ functionCallingConfig: z.object({
+		mode: z.enum([
+			"AUTO",
+			"NONE",
+			"ANY",
+			"MODE_UNSPECIFIED"
+		]).optional(),
+		allowedFunctionNames: z.array(z.string()).optional()
+	}).optional() }).optional(),
 	cachedContent: z.never().optional()
 });
-function visibleText(value) {
-	return value.parts.filter((p) => !p.thought).map((p) => p.text).join("\n");
+var GeminiTranslationError = class extends Error {};
+function imagePart(value) {
+	return {
+		type: "image_url",
+		image_url: { url: `data:${value.mimeType};base64,${value.data}` }
+	};
+}
+function schema(value) {
+	if (!value || typeof value !== "object" || Array.isArray(value)) return value;
+	const { propertyOrdering: _, nullable,...out } = value;
+	if (typeof out.type === "string") {
+		const type = out.type.toLowerCase();
+		out.type = nullable === true ? [type, "null"] : type;
+	}
+	if (out.properties && typeof out.properties === "object") out.properties = Object.fromEntries(Object.entries(out.properties).map(([k, v]) => [k, schema(v)]));
+	for (const key of ["items", "additionalProperties"]) if (out[key] !== void 0) out[key] = schema(out[key]);
+	for (const key of [
+		"anyOf",
+		"allOf",
+		"oneOf"
+	]) if (Array.isArray(out[key])) out[key] = out[key].map((item) => schema(item));
+	return out;
+}
+function translateContents(input) {
+	const messages = [];
+	const pending = /* @__PURE__ */ new Map();
+	const used = /* @__PURE__ */ new Set();
+	const resultImages = [];
+	if (input.systemInstruction) messages.push({
+		role: "system",
+		content: input.systemInstruction.parts.map((p) => p.text).join("\n")
+	});
+	for (const [turn, item] of input.contents.entries()) {
+		const role = item.role === "model" ? "assistant" : "user";
+		const parts = [];
+		const calls = [];
+		const results = [];
+		if (item.parts.some((p) => "functionCall" in p) && item.parts.some((p) => "functionResponse" in p)) throw new GeminiTranslationError("Function calls and responses must be separate contents");
+		for (const [index, p] of item.parts.entries()) if ("text" in p) {
+			if (!p.thought) parts.push({
+				type: "text",
+				text: p.text
+			});
+		} else if ("inlineData" in p) {
+			if (role !== "user") throw new GeminiTranslationError("Images must be provided in user content");
+			parts.push(imagePart(p.inlineData));
+		} else if ("functionCall" in p) {
+			if (role !== "assistant") throw new GeminiTranslationError("Function calls must be model content");
+			const call = p.functionCall;
+			let id = call.id || `gemini_call_${turn}_${index}`;
+			while (!call.id && used.has(id)) id += "_";
+			if (used.has(id)) throw new GeminiTranslationError("Duplicate function call ID");
+			used.add(id);
+			pending.set(id, call.name);
+			calls.push({
+				id,
+				type: "function",
+				function: {
+					name: call.name,
+					arguments: JSON.stringify(call.args ?? {})
+				}
+			});
+		} else {
+			const result = p.functionResponse;
+			const id = result.id || [...pending].find(([, name]) => name === result.name)?.[0];
+			if (!id || pending.get(id) !== result.name) throw new GeminiTranslationError("Function response does not match a pending call");
+			pending.delete(id);
+			results.push({
+				role: "tool",
+				tool_call_id: id,
+				content: JSON.stringify(result.response)
+			});
+			if (result.parts?.length) resultImages.push({
+				type: "text",
+				text: `Images returned by the tool ${result.name}:`
+			}, ...result.parts.map((x) => imagePart(x.inlineData)));
+		}
+		messages.push(...results);
+		if (pending.size > 0 && parts.length > 0 && (role === "user" || calls.length === 0)) throw new GeminiTranslationError("All pending function calls must be answered before user content");
+		if (pending.size === 0 && resultImages.length > 0) messages.push({
+			role: "user",
+			content: resultImages.splice(0)
+		});
+		if (parts.length > 0 || calls.length > 0) {
+			const content$1 = parts.some((p) => p.type === "image_url") ? parts : parts.map((p) => p.type === "text" ? p.text : "").join("\n");
+			messages.push({
+				role,
+				content: parts.length > 0 ? content$1 : null,
+				...calls.length > 0 ? { tool_calls: calls } : {}
+			});
+		}
+	}
+	if (pending.size > 0) throw new GeminiTranslationError("Missing function responses");
+	if (!messages.some((m) => m.role !== "system")) throw new GeminiTranslationError("No visible conversation content");
+	return messages;
+}
+function toolChoice(mode, functions) {
+	if (mode === "NONE") return "none";
+	if (mode !== "ANY") return void 0;
+	if (functions.length === 1) return {
+		type: "function",
+		function: { name: functions[0].name }
+	};
+	return "required";
+}
+function translateTools$1(input) {
+	const calling = input.toolConfig?.functionCallingConfig;
+	if (input.tools?.some((t) => Object.keys(t).some((k) => k !== "functionDeclarations"))) throw new GeminiTranslationError("Only client-side function declarations are supported");
+	const declarations = input.tools?.flatMap((t) => t.functionDeclarations ?? []) ?? [];
+	const allowed = calling?.allowedFunctionNames;
+	const functions = allowed?.length ? declarations.filter((d) => allowed.includes(d.name)) : declarations;
+	if ((calling?.mode === "ANY" || allowed?.length) && functions.length === 0) throw new GeminiTranslationError("No permitted function declarations");
+	if (functions.length === 0) return {};
+	return {
+		tools: functions.map((d) => ({
+			type: "function",
+			function: {
+				name: d.name,
+				description: d.description,
+				parameters: d.parametersJsonSchema ?? schema(d.parameters) ?? {
+					type: "object",
+					properties: {}
+				}
+			}
+		})),
+		tool_choice: toolChoice(calling?.mode, functions)
+	};
 }
 function toChatPayload(model, input) {
-	const messages = input.contents.map((item) => ({
-		role: item.role === "model" ? "assistant" : "user",
-		content: visibleText(item)
-	}));
-	if (input.systemInstruction) messages.unshift({
-		role: "system",
-		content: visibleText(input.systemInstruction)
-	});
 	const config = input.generationConfig;
 	return {
 		model,
-		messages,
+		messages: translateContents(input),
 		max_completion_tokens: config?.maxOutputTokens,
 		temperature: config?.temperature,
 		top_p: config?.topP,
-		stop: config?.stopSequences
+		stop: config?.stopSequences,
+		response_format: config?.responseMimeType === "application/json" ? { type: "json_object" } : void 0,
+		...translateTools$1(input)
 	};
 }
-const finishReasons = {
-	stop: "STOP",
-	length: "MAX_TOKENS",
-	content_filter: "SAFETY"
-};
+function geminiFinish(reason) {
+	switch (reason) {
+		case "stop":
+		case "tool_calls": return "STOP";
+		case "length": return "MAX_TOKENS";
+		case "content_filter": return "SAFETY";
+		default: return "OTHER";
+	}
+}
+function geminiToolPart(call) {
+	const parsed = object.safeParse(JSON.parse(call.function.arguments || "{}"));
+	if (!parsed.success) throw new Error("Copilot returned invalid function arguments");
+	return { functionCall: {
+		id: call.id,
+		name: call.function.name,
+		args: parsed.data
+	} };
+}
+function geminiUsage(usage) {
+	const thoughts = usage.reasoning_tokens;
+	const output = usage.completion_tokens;
+	return {
+		promptTokenCount: usage.prompt_tokens,
+		candidatesTokenCount: output === void 0 ? void 0 : Math.max(0, output - (thoughts ?? 0)),
+		totalTokenCount: usage.total_tokens,
+		cachedContentTokenCount: usage.cache_read_tokens,
+		thoughtsTokenCount: thoughts
+	};
+}
 function toGeminiResponse(response) {
 	const choice = response.choices.at(0);
-	if (!choice) return void 0;
-	const finishReason = finishReasons[choice.finish_reason];
-	if (!finishReason) return void 0;
-	const usage = readCopilotUsage(response);
+	if (!choice || ["error", "unknown"].includes(choice.finish_reason)) return void 0;
+	const parts = [];
+	if (typeof choice.message.content === "string" && choice.message.content) parts.push({ text: choice.message.content });
+	for (const call of choice.message.tool_calls ?? []) parts.push(geminiToolPart(call));
 	return {
 		candidates: [{
 			index: 0,
 			content: {
 				role: "model",
-				parts: typeof choice.message.content === "string" ? [{ text: choice.message.content }] : []
+				parts
+			},
+			finishReason: geminiFinish(choice.finish_reason)
+		}],
+		modelVersion: response.model,
+		usageMetadata: geminiUsage(readCopilotUsage(response))
+	};
+}
+
+//#endregion
+//#region src/routes/gemini/stream.ts
+function parseChunk(data) {
+	const chunk = JSON.parse(data);
+	if (chunk.error || ["error", "unknown"].includes(chunk.choices?.at(0)?.finish_reason ?? "")) throw new Error("Copilot returned a streaming error");
+	return chunk;
+}
+function collectToolDeltas(tools, delta) {
+	for (const fragment of delta?.tool_calls ?? []) {
+		const call = tools.get(fragment.index) ?? {
+			id: "",
+			type: "function",
+			function: {
+				name: "",
+				arguments: ""
+			}
+		};
+		if (fragment.id) call.id = fragment.id;
+		if (fragment.function?.name) call.function.name = fragment.function.name;
+		call.function.arguments += fragment.function?.arguments ?? "";
+		tools.set(fragment.index, call);
+	}
+}
+async function* geminiStream(upstream, model, onUsage) {
+	const tools = /* @__PURE__ */ new Map();
+	let usage;
+	let finish;
+	let modelVersion = model;
+	const candidate = (parts, finishReason) => ({
+		candidates: [{
+			index: 0,
+			content: {
+				role: "model",
+				parts
 			},
 			finishReason
 		}],
-		modelVersion: response.model,
-		usageMetadata: {
-			promptTokenCount: usage.prompt_tokens,
-			candidatesTokenCount: usage.completion_tokens,
-			totalTokenCount: usage.total_tokens,
-			cachedContentTokenCount: usage.cache_read_tokens
+		modelVersion
+	});
+	for await (const event of upstream) {
+		if (!event.data) continue;
+		if (event.data === "[DONE]") break;
+		const chunk = parseChunk(event.data);
+		if (chunk.model) modelVersion = chunk.model;
+		const next = readChatChunkUsage(chunk);
+		if (Object.keys(next).length > 0) {
+			usage = mergeUsageSnapshot(usage, next);
+			onUsage(usage);
 		}
+		const choice = chunk.choices?.at(0);
+		if (!choice) continue;
+		if (choice.finish_reason) finish = choice.finish_reason;
+		collectToolDeltas(tools, choice.delta);
+		if (choice.delta?.content) yield candidate([{ text: choice.delta.content }]);
+		if (finish && tools.size > 0) {
+			const parts = [...tools].sort(([a], [b]) => a - b).map(([, call]) => {
+				if (!call.function.name) throw new Error("Copilot returned an unnamed function call");
+				return geminiToolPart({
+					...call,
+					id: call.id || `gemini_call_${crypto.randomUUID()}`
+				});
+			});
+			tools.clear();
+			yield candidate(parts);
+		}
+	}
+	if (!finish) throw new Error("Copilot stream ended without a final status");
+	yield {
+		...candidate([], geminiFinish(finish)),
+		...usage ? { usageMetadata: geminiUsage(usage) } : {}
 	};
 }
 
@@ -7225,22 +7560,38 @@ function resolveGeminiAlias(c, alias) {
 }
 async function generate(c, model, stream) {
 	const raw = await c.req.json().catch(() => void 0);
-	const input = geminiTextRequest.safeParse(raw);
-	if (!input.success) return errorResponse(c, 400, "Expected Gemini text contents; tool execution and non-text parts are not supported");
+	const input = geminiRequest.safeParse(raw);
+	if (!input.success) return errorResponse(c, 400, "Unsupported Gemini request: expected text, inline images or function parts");
 	await checkRateLimit(state);
 	if (state.manualApprove) await awaitApproval();
-	const response = await createChatCompletions(toChatPayload(model, input.data), c.get("trace_capture_upstream"));
-	if (Symbol.asyncIterator in response) return errorResponse(c, 502, "Expected a buffered Copilot completion");
+	const response = await createChatCompletions({
+		...toChatPayload(model, input.data),
+		...stream ? { stream: true } : {}
+	}, c.get("trace_capture_upstream"));
+	if (Symbol.asyncIterator in response) return streamSSE(c, async (output) => {
+		await withKeepalive(output, async (touch) => {
+			try {
+				for await (const chunk of geminiStream(response, model, (usage) => c.set("usage", usage))) {
+					if (output.aborted) break;
+					await output.writeSSE({ data: JSON.stringify(chunk) });
+					touch();
+				}
+			} catch {
+				if (!output.aborted) await output.writeSSE({ data: JSON.stringify({ error: {
+					code: 502,
+					status: "UNAVAILABLE",
+					message: "Invalid or incomplete Copilot stream"
+				} }) });
+			}
+		});
+	});
 	c.set("usage", readCopilotUsage(response));
 	const body = toGeminiResponse(response);
 	if (!body) return errorResponse(c, 502, "Copilot returned no compatible candidate");
-	if (!stream) return c.json(body);
-	return c.body(`data: ${JSON.stringify(body)}\n\n`, 200, {
-		"content-type": "text/event-stream; charset=utf-8",
-		"cache-control": "no-cache"
-	});
+	return c.json(body);
 }
 async function handleGeminiError(c, error) {
+	if (error instanceof GeminiTranslationError) return errorResponse(c, 400, error.message);
 	if (error instanceof HTTPError) {
 		const message = (await error.response.json().catch(() => void 0))?.error?.message;
 		return errorResponse(c, error.response.status, typeof message === "string" ? message : error.message);
@@ -8320,8 +8671,8 @@ function translateUserMessage(message) {
 			text: block.text
 		});
 		else {
-			const imagePart = translateImageBlock(block);
-			if (imagePart) contentParts.push(imagePart);
+			const imagePart$1 = translateImageBlock(block);
+			if (imagePart$1) contentParts.push(imagePart$1);
 		}
 		if (contentParts.length > 0) items.push({
 			type: "message",
@@ -8394,15 +8745,15 @@ function translateTools(tools) {
 		parameters: tool.input_schema
 	}));
 }
-function translateToolChoice(toolChoice) {
-	if (!toolChoice) return void 0;
-	switch (toolChoice.type) {
+function translateToolChoice(toolChoice$1) {
+	if (!toolChoice$1) return void 0;
+	switch (toolChoice$1.type) {
 		case "auto": return "auto";
 		case "any": return "required";
 		case "tool":
-			if (toolChoice.name) return {
+			if (toolChoice$1.name) return {
 				type: "function",
-				name: toolChoice.name
+				name: toolChoice$1.name
 			};
 			consola.warn("tool_choice.type is 'tool' but no name was provided — falling back to 'auto'");
 			return "auto";
@@ -8841,48 +9192,6 @@ function translateResponsesToAnthropic(response) {
 
 //#endregion
 //#region src/routes/messages/stream-translation.ts
-/**
-* Telemetry helper (issue #34): inspect a parsed Anthropic stream event and
-* stash any usage figures it carries on the Hono context for the telemetry
-* middleware.
-*
-* Preference order:
-*   1. Copilot's `copilot_usage.token_details` if the event carries it
-*      (Copilot embeds this on `message_delta` events alongside the native
-*      anthropic `usage` block). This gives us the canonical input /
-*      output / cache_read / cache_write counts.
-*   2. Native Anthropic `usage.input_tokens` / `usage.output_tokens` as
-*      captured by previous versions.
-*
-* Returns the updated `(input, output)` pair so the caller can keep its
-* own running state without re-reading the event.
-*/
-function stashAnthropicUsage(c, parsed, prev) {
-	let [input, output] = prev;
-	const fromCopilot = readCopilotUsage(parsed);
-	if (fromCopilot.prompt_tokens !== void 0 || fromCopilot.completion_tokens !== void 0 || fromCopilot.cache_read_tokens !== void 0 || fromCopilot.cache_creation_tokens !== void 0) {
-		if (fromCopilot.prompt_tokens !== void 0) input = fromCopilot.prompt_tokens;
-		if (fromCopilot.completion_tokens !== void 0) output = fromCopilot.completion_tokens;
-		c.set("usage", fromCopilot);
-		return [input, output];
-	}
-	if (parsed.type === "message_start") {
-		const usage = parsed.message?.usage;
-		if (typeof usage?.input_tokens === "number") input = usage.input_tokens;
-		if (typeof usage?.output_tokens === "number") output = usage.output_tokens;
-	} else if (parsed.type === "message_delta") {
-		const u = parsed.usage;
-		if (u) {
-			if (typeof u.input_tokens === "number") input = u.input_tokens;
-			if (typeof u.output_tokens === "number") output = u.output_tokens;
-		}
-	}
-	if (input !== void 0 || output !== void 0) c.set("usage", {
-		prompt_tokens: input,
-		completion_tokens: output
-	});
-	return [input, output];
-}
 function isToolBlockOpen(state$1) {
 	if (!state$1.contentBlockOpen) return false;
 	return Object.values(state$1.toolCalls).some((tc) => tc.anthropicBlockIndex === state$1.contentBlockIndex);
@@ -9055,13 +9364,12 @@ async function handleNative(c, payload, clientAlias) {
 	const response = await createMessagesNative(payload, onUpstream, clientBeta, defaultEffort);
 	if (!payload.stream) {
 		consola.debug("Native non-streaming response:", JSON.stringify(response).slice(0, 400));
-		c.set("usage", readCopilotUsage(response));
+		c.set("usage", readCopilotUsage(response, "anthropic"));
 		return c.json(response);
 	}
 	consola.debug("Native streaming response — proxying SSE events");
 	return streamSSE(c, async (stream) => {
-		let inputTokens;
-		let outputTokens;
+		const usageSnapshot = {};
 		try {
 			await withKeepalive(stream, async (touch) => {
 				for await (const rawEvent of response) {
@@ -9075,7 +9383,8 @@ async function handleNative(c, payload, clientAlias) {
 					try {
 						const parsed = JSON.parse(rawEvent.data);
 						consola.debug("Native SSE event:", parsed.type);
-						[inputTokens, outputTokens] = stashAnthropicUsage(c, parsed, [inputTokens, outputTokens]);
+						const usage = collectAnthropicUsage(parsed, usageSnapshot);
+						c.set("usage", mergeUsageSnapshot(c.get("usage"), usage));
 					} catch {
 						consola.warn("Could not parse native SSE chunk for logging:", rawEvent.data.slice(0, 200));
 					}
@@ -9196,8 +9505,8 @@ async function handleTranslated(c, anthropicPayload, clientAlias) {
 						consola.warn(`[/v1/messages stream] dropped unparseable chunk (${String(parseErr)}):`, rawEvent.data.slice(0, 200));
 						continue;
 					}
-					const u = readCopilotUsage(chunk);
-					if (u.prompt_tokens !== void 0 || u.completion_tokens !== void 0) c.set("usage", u);
+					const u = readChatChunkUsage(chunk);
+					if (Object.keys(u).length > 0) c.set("usage", mergeUsageSnapshot(c.get("usage"), u));
 					const events$1 = translateChunkToAnthropicEvents(chunk, streamState);
 					for (const event of events$1) {
 						consola.debug("Translated Anthropic event:", JSON.stringify(event));
@@ -9268,8 +9577,6 @@ function streamResponsesAsAnthropic(c, payload, defaultEffort) {
 		const rawResponse = settled;
 		return streamSSE(c, async (stream) => {
 			const streamState = makeResponsesStreamState();
-			let inputTokens;
-			let outputTokens;
 			try {
 				await withKeepalive(stream, async (touch) => {
 					for await (const rawEvent of rawResponse) {
@@ -9281,10 +9588,11 @@ function streamResponsesAsAnthropic(c, payload, defaultEffort) {
 							consola.warn("Could not parse Responses SSE chunk:", rawEvent.data.slice(0, 200));
 						}
 						consola.debug("Responses SSE event:", eventType);
+						const usage = readResponsesEventUsage(parsedData, eventType);
+						if (Object.keys(usage).length > 0) c.set("usage", mergeUsageSnapshot(c.get("usage"), usage));
 						const anthropicEvents = translateResponsesEventToAnthropic(eventType, parsedData, streamState);
 						for (const event of anthropicEvents) {
 							consola.debug("Translated Responses→Anthropic event:", event.type);
-							[inputTokens, outputTokens] = stashAnthropicUsage(c, event, [inputTokens, outputTokens]);
 							await stream.writeSSE({
 								event: event.type,
 								data: JSON.stringify(event)
@@ -9446,7 +9754,7 @@ async function handleResponses(c) {
 	if (!payload.stream) {
 		const sanitised = sanitiseResponsesOutput(response);
 		consola.debug("Responses non-streaming response:", JSON.stringify(sanitised).slice(0, 400));
-		c.set("usage", readCopilotUsage(sanitised));
+		c.set("usage", readCopilotUsage(response));
 		return c.json(sanitised);
 	}
 	return streamResponsesEvents(c, response);
@@ -9458,6 +9766,7 @@ function streamResponsesEvents(c, response) {
 			await withKeepalive(stream, async (touch) => {
 				for await (const rawEvent of response) {
 					if (!rawEvent.data) continue;
+					stashResponsesUsage(c, rawEvent.data, rawEvent.event);
 					const forwardData = sanitiseSseDataIfPossible(rawEvent.data);
 					await stream.writeSSE({
 						event: rawEvent.event,
@@ -9488,6 +9797,13 @@ function streamResponsesEvents(c, response) {
 			});
 		} catch {}
 	});
+}
+function stashResponsesUsage(c, data, type) {
+	if (type && type !== "response.completed" && type !== "response.incomplete" && type !== "response.failed") return;
+	try {
+		const usage = readResponsesEventUsage(JSON.parse(data), type);
+		if (Object.keys(usage).length > 0) c.set("usage", mergeUsageSnapshot(c.get("usage"), usage));
+	} catch {}
 }
 /**
 * SSE events like `response.output_item.done` carry full item snapshots which

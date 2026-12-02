@@ -7,7 +7,11 @@ import type { TelemetryVar } from "~/middleware/telemetry"
 
 import { awaitApproval } from "~/lib/approval"
 import { getConfig } from "~/lib/config-store"
-import { readCopilotUsage } from "~/lib/copilot-usage"
+import {
+  mergeUsageSnapshot,
+  readCopilotUsage,
+  readResponsesEventUsage,
+} from "~/lib/copilot-usage"
 import { applyDefaultModelRewrite, isAppliedError } from "~/lib/default-model"
 import { checkRateLimit } from "~/lib/rate-limit"
 import { withKeepalive } from "~/lib/sse-keepalive"
@@ -110,7 +114,7 @@ export async function handleResponses(
     )
     // Telemetry: capture Copilot's token counts before returning so the
     // events table reflects /v1/responses traffic too.
-    c.set("usage", readCopilotUsage(sanitised))
+    c.set("usage", readCopilotUsage(response))
     return c.json(sanitised)
   }
 
@@ -138,6 +142,7 @@ function streamResponsesEvents(
             event?: string
           }>) {
             if (!rawEvent.data) continue
+            stashResponsesUsage(c, rawEvent.data, rawEvent.event)
             const forwardData = sanitiseSseDataIfPossible(rawEvent.data)
             await stream.writeSSE({
               event: rawEvent.event,
@@ -180,6 +185,27 @@ function streamResponsesEvents(
       }
     },
   )
+}
+
+function stashResponsesUsage(
+  c: Context<{ Variables: TelemetryVar }>,
+  data: string,
+  type?: string,
+) {
+  if (
+    type
+    && type !== "response.completed"
+    && type !== "response.incomplete"
+    && type !== "response.failed"
+  )
+    return
+  try {
+    const usage = readResponsesEventUsage(JSON.parse(data) as unknown, type)
+    if (Object.keys(usage).length > 0)
+      c.set("usage", mergeUsageSnapshot(c.get("usage"), usage))
+  } catch {
+    // Usage extraction must not change the forwarded SSE data.
+  }
 }
 
 /**
