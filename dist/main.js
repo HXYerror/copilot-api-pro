@@ -5904,6 +5904,11 @@ function resolveFinalThinking(c, snapshotThinking) {
 	return snapshotThinking;
 }
 function computeStatusAndError(c, ctx) {
+	const failure = c.get("stream_failure");
+	if (!ctx.threw && failure) return {
+		status: failure.status,
+		errorTag: failure.tag
+	};
 	const status = ctx.threw ? 500 : c.res.status;
 	const errorTag = ctx.aborted && status < 400 ? "client_aborted" : statusToErrorTag(status);
 	return {
@@ -6015,8 +6020,8 @@ function instrumentResponseOrInsert(c, ctx) {
 			},
 			cancel(reason) {
 				consola.debug(`[telemetry] stream cancelled: ${String(reason ?? "client_disconnect")}`);
-				fire({ aborted: true });
 				sourceReader.cancel(reason).catch(() => {});
+				fire({ aborted: true });
 			}
 		});
 		c.res = new Response(wrapped, {
@@ -6452,7 +6457,8 @@ const traceMiddleware = async (c, next) => {
 				if (timer) clearTimeout(timer);
 			}
 		}
-		const isError = threw || c.res.status >= 400;
+		const streamFailure = c.var.stream_failure;
+		const isError = threw || c.res.status >= 400 || streamFailure !== void 0;
 		const effectiveLevel = level === "full" || isError ? "full" : "headers";
 		const stripBody = (leg) => {
 			if (!leg) return void 0;
@@ -6482,7 +6488,10 @@ const traceMiddleware = async (c, next) => {
 					body: effectiveLevel === "full" ? bodyOrTruncated(resState) : void 0
 				},
 				latency_ms: Date.now() - start$1,
-				meta: traceMeta
+				meta: streamFailure ? {
+					...traceMeta,
+					stream_failure: streamFailure
+				} : traceMeta
 			});
 		} catch (err) {
 			consola.error(`[trace] writeTrace failed (continuing): ${String(err)}`);
@@ -6989,32 +6998,62 @@ function sanitiseCopilotChatPayload(payload) {
 		max_tokens: limit
 	};
 }
-const createChatCompletions = async (payload, onUpstream, streamOptions) => {
-	if (!state.copilotToken) throw new Error("Copilot token not found");
+function chatHeaders(payload) {
 	const enableVision = payload.messages.some((x) => typeof x.content !== "string" && x.content?.some((x$1) => x$1.type === "image_url"));
 	const isAgentCall$1 = payload.messages.some((msg) => ["assistant", "tool"].includes(msg.role));
-	const headers = {
+	return {
 		...copilotHeaders(state, enableVision),
 		"X-Initiator": isAgentCall$1 ? "agent" : "user"
 	};
+}
+const createChatCompletions = async (payload, onUpstream, streamOptions) => {
+	if (!state.copilotToken) throw new Error("Copilot token not found");
+	const headers = chatHeaders(payload);
 	const sanitised = sanitiseCopilotChatPayload(payload);
 	const upstreamPayload = payload.stream === true && payload.stream_options === void 0 ? {
 		...sanitised,
 		stream_options: { include_usage: true }
 	} : sanitised;
 	const url = `${copilotBaseUrl(state)}/chat/completions`;
-	let response = await fetch(url, {
+	const request = {
+		method: "POST",
+		url,
+		headers,
+		body: upstreamPayload
+	};
+	if (streamOptions) onUpstream?.({ req: request });
+	const response = await fetch(url, {
 		method: "POST",
 		headers,
 		body: JSON.stringify(upstreamPayload),
 		signal: streamOptions?.signal
 	});
-	if (onUpstream) try {
+	streamOptions?.onHeaders();
+	const upstream = await captureChatResponse(response, {
+		request,
+		onUpstream,
+		streamOptions,
+		stream: payload.stream === true
+	});
+	if (!upstream.ok) {
+		consola.error("Failed to create chat completions", upstream);
+		throw new HTTPError("Failed to create chat completions", upstream);
+	}
+	if (payload.stream) {
+		if (streamOptions) return observeEvents(upstream, streamOptions);
+		return events(upstream);
+	}
+	return await upstream.json();
+};
+async function captureChatResponse(response, { request, onUpstream, streamOptions, stream }) {
+	if (!onUpstream) return response;
+	let forward = response;
+	try {
 		const { status, headers: responseHeaders } = response;
 		let responseBody;
 		let captured;
 		let truncated = false;
-		if (!payload.stream || streamOptions && !response.ok) responseBody = await response.clone().text();
+		if (!stream || streamOptions && !response.ok) responseBody = await response.clone().text();
 		else if (streamOptions && response.body) {
 			const decoder = new TextDecoder();
 			let remaining = 256 * 1024;
@@ -7035,18 +7074,13 @@ const createChatCompletions = async (payload, onUpstream, streamOptions) => {
 					captured = buffer + decoder.decode();
 				}
 			}), { signal: streamOptions.signal });
-			response = new Response(body, {
+			forward = new Response(body, {
 				status,
 				headers: responseHeaders
 			});
 		}
 		onUpstream({
-			req: {
-				method: "POST",
-				url,
-				headers,
-				body: upstreamPayload
-			},
+			req: request,
 			res: {
 				status,
 				headers: responseHeaders,
@@ -7059,16 +7093,8 @@ const createChatCompletions = async (payload, onUpstream, streamOptions) => {
 	} catch (err) {
 		consola.warn(`[trace] upstream capture failed: ${String(err)}`);
 	}
-	if (!response.ok) {
-		consola.error("Failed to create chat completions", response);
-		throw new HTTPError("Failed to create chat completions", response);
-	}
-	if (payload.stream) {
-		if (streamOptions) return observeEvents(response, streamOptions);
-		return events(response);
-	}
-	return await response.json();
-};
+	return forward;
+}
 async function* observeEvents(response, { signal, onFirstEvent }) {
 	let received = false;
 	for await (const event of events(response, signal)) {
@@ -7602,16 +7628,21 @@ const errorNames = {
 	403: "PERMISSION_DENIED",
 	404: "NOT_FOUND",
 	429: "RESOURCE_EXHAUSTED",
+	499: "CANCELLED",
 	500: "INTERNAL",
 	502: "UNAVAILABLE",
-	503: "UNAVAILABLE"
+	503: "UNAVAILABLE",
+	504: "DEADLINE_EXCEEDED"
 };
-function errorResponse(c, code, message) {
-	return c.json({ error: {
+function geminiError(code, message) {
+	return { error: {
 		code,
 		status: errorNames[code] ?? "UNKNOWN",
 		message
-	} }, code);
+	} };
+}
+function errorResponse(c, code, message) {
+	return c.json(geminiError(code, message), code);
 }
 function resolveGeminiAlias(c, alias) {
 	const { models } = getConfig();
@@ -7652,33 +7683,89 @@ async function generate(c, model, stream) {
 	await checkRateLimit(state);
 	if (state.manualApprove) await awaitApproval();
 	const includeThoughts = input.data.generationConfig?.thinkingConfig?.includeThoughts;
+	const payload = toChatPayload(model, input.data);
+	if (stream) return generateStream(c, payload, includeThoughts);
+	const response = await createChatCompletions(payload, c.get("trace_capture_upstream"));
+	if (Symbol.asyncIterator in response) return errorResponse(c, 502, "Copilot returned an unexpected stream");
+	c.set("usage", readCopilotUsage(response));
+	const body = toGeminiResponse(response, includeThoughts);
+	if (!body) return errorResponse(c, 502, "Copilot returned no compatible candidate");
+	return c.json(body);
+}
+function classifyStreamFailure(error, { cancelled, timedOut, receivedHeaders }) {
+	if (cancelled) return {
+		status: 499,
+		tag: "client_aborted"
+	};
+	if (timedOut) return {
+		status: 504,
+		tag: "upstream_header_timeout"
+	};
+	if (error instanceof HTTPError) return {
+		status: error.response.status,
+		tag: "upstream_http_error"
+	};
+	return {
+		status: 502,
+		tag: receivedHeaders ? "upstream_stream_error" : "upstream_connection_error"
+	};
+}
+function streamErrorMessage(error, failure) {
+	if (error instanceof HTTPError) return upstreamErrorMessage(error);
+	if (failure.status === 504) return "Timed out waiting for Copilot response";
+	if (failure.tag === "upstream_connection_error") return "Could not connect to Copilot";
+	return "Invalid or incomplete Copilot stream";
+}
+async function upstreamErrorMessage(error) {
+	const message = (await error.response.json().catch(() => void 0))?.error?.message;
+	return typeof message === "string" ? message : error.message;
+}
+function generateStream(c, payload, includeThoughts) {
 	const started = performance.now();
 	const elapsed = () => Math.round(performance.now() - started);
 	const abort = new AbortController();
 	const signal = AbortSignal.any([c.req.raw.signal, abort.signal]);
 	const progress = {};
-	if (stream) c.set("trace_meta", {
+	c.set("trace_meta", {
 		...c.get("trace_meta"),
 		gemini_stream: progress
 	});
-	const response = await createChatCompletions({
-		...toChatPayload(model, input.data),
-		...stream ? { stream: true } : {}
-	}, c.get("trace_capture_upstream"), stream ? {
-		signal,
-		onFirstEvent: () => {
-			progress.upstream_first_event_ms = elapsed();
-		}
-	} : void 0);
-	if (Symbol.asyncIterator in response) return streamSSE(c, async (output) => {
+	return streamSSE(c, async (output) => {
+		const deadline = new AbortController();
+		const timer = setTimeout(() => deadline.abort(), 12e4);
+		const fetchSignal = AbortSignal.any([signal, deadline.signal]);
 		output.onAbort(() => {
-			progress.outcome ??= "downstream_cancelled";
+			if (!progress.outcome) {
+				progress.outcome = "downstream_cancelled";
+				c.set("stream_failure", {
+					status: 499,
+					tag: "client_aborted"
+				});
+			}
 			abort.abort();
 		});
 		await withKeepalive(output, async (touch) => {
 			try {
+				const opening = output.write(": keepalive\n\n");
+				opening.catch(() => {});
+				const response = await createChatCompletions({
+					...payload,
+					stream: true
+				}, c.get("trace_capture_upstream"), {
+					signal: fetchSignal,
+					onHeaders: () => {
+						clearTimeout(timer);
+						progress.upstream_headers_ms = elapsed();
+					},
+					onFirstEvent: () => {
+						progress.upstream_first_event_ms = elapsed();
+					}
+				});
+				clearTimeout(timer);
+				if (!(Symbol.asyncIterator in response)) throw new Error("Copilot returned an unexpected response");
+				await opening;
 				for await (const chunk of geminiStream(response, {
-					model,
+					model: payload.model,
 					onUsage: (usage) => c.set("usage", usage),
 					includeThoughts
 				})) {
@@ -7687,30 +7774,30 @@ async function generate(c, model, stream) {
 					await output.writeSSE({ data: JSON.stringify(chunk) });
 					touch();
 				}
-				progress.outcome ??= signal.aborted ? "downstream_cancelled" : "completed";
-			} catch {
-				progress.outcome ??= signal.aborted ? "downstream_cancelled" : "stream_error";
-				if (!signal.aborted) await output.writeSSE({ data: JSON.stringify({ error: {
-					code: 502,
-					status: "UNAVAILABLE",
-					message: "Invalid or incomplete Copilot stream"
-				} }) });
+				if (signal.aborted) throw signal.reason;
+				Object.assign(progress, { outcome: "completed" });
+			} catch (error) {
+				const failure = classifyStreamFailure(error, {
+					cancelled: signal.aborted,
+					timedOut: deadline.signal.aborted,
+					receivedHeaders: progress.upstream_headers_ms !== void 0
+				});
+				c.set("stream_failure", failure);
+				progress.outcome = signal.aborted ? "downstream_cancelled" : "stream_error";
+				if (!signal.aborted) {
+					const message = await streamErrorMessage(error, failure);
+					await output.writeSSE({ data: JSON.stringify(geminiError(failure.status, message)) });
+				}
 			} finally {
+				clearTimeout(timer);
 				abort.abort();
 			}
 		});
 	});
-	c.set("usage", readCopilotUsage(response));
-	const body = toGeminiResponse(response, includeThoughts);
-	if (!body) return errorResponse(c, 502, "Copilot returned no compatible candidate");
-	return c.json(body);
 }
 async function handleGeminiError(c, error) {
 	if (error instanceof GeminiTranslationError) return errorResponse(c, 400, error.message);
-	if (error instanceof HTTPError) {
-		const message = (await error.response.json().catch(() => void 0))?.error?.message;
-		return errorResponse(c, error.response.status, typeof message === "string" ? message : error.message);
-	}
+	if (error instanceof HTTPError) return errorResponse(c, error.response.status, await upstreamErrorMessage(error));
 	consola.error("Gemini text request failed:", error);
 	return errorResponse(c, 500, "Gemini text request failed");
 }
