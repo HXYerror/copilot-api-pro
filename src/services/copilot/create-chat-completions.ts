@@ -50,6 +50,7 @@ function sanitiseCopilotChatPayload(payload: ChatCompletionsPayload) {
 export const createChatCompletions = async (
   payload: ChatCompletionsPayload,
   onUpstream?: UpstreamCaptureFn,
+  streamOptions?: { signal: AbortSignal; onFirstEvent: () => void },
 ) => {
   if (!state.copilotToken) throw new Error("Copilot token not found")
 
@@ -86,29 +87,59 @@ export const createChatCompletions = async (
     : sanitised
 
   const url = `${copilotBaseUrl(state)}/chat/completions`
-  const response = await fetch(url, {
+  let response = await fetch(url, {
     method: "POST",
     headers,
     body: JSON.stringify(upstreamPayload),
+    signal: streamOptions?.signal,
   })
 
-  // Trace upstream-leg capture (task #25). For non-streaming responses
-  // (success OR error) we .clone() and read the body without consuming
-  // the original — error bodies are small and crucial for debugging.
-  // For streaming responses we capture headers+status only; the body is
-  // an SSE stream that gets consumed by events() below, and the
-  // proxy→client SSE leg is already captured by the trace middleware
-  // wrapper on c.res.
   if (onUpstream) {
     try {
-      const responseBody =
-        payload.stream ? undefined : await response.clone().text()
+      const { status, headers: responseHeaders } = response
+      let responseBody: string | undefined
+      let captured: string | undefined
+      let truncated = false
+      if (!payload.stream || (streamOptions && !response.ok)) {
+        responseBody = await response.clone().text()
+      } else if (streamOptions && response.body) {
+        // Tap the same stream the parser reads, not a tee. A trace snapshot
+        // can read partial bytes immediately even if the client disconnects.
+        const decoder = new TextDecoder()
+        let remaining = 256 * 1024
+        let buffer = ""
+        captured = buffer
+        const body = response.body.pipeThrough(
+          new TransformStream<Uint8Array, Uint8Array>({
+            transform(chunk, controller) {
+              const size = Math.min(chunk.byteLength, remaining)
+              if (size > 0) {
+                buffer += decoder.decode(chunk.subarray(0, size), {
+                  stream: true,
+                })
+                remaining -= size
+                captured = buffer
+              }
+              if (chunk.byteLength > size) truncated = true
+              controller.enqueue(chunk)
+            },
+            flush() {
+              captured = buffer + decoder.decode()
+            },
+          }),
+          { signal: streamOptions.signal },
+        )
+        response = new Response(body, { status, headers: responseHeaders })
+      }
       onUpstream({
         req: { method: "POST", url, headers, body: upstreamPayload },
         res: {
-          status: response.status,
-          headers: response.headers,
-          body: responseBody,
+          status,
+          headers: responseHeaders,
+          get body() {
+            if (captured === undefined) return responseBody
+            return truncated ? `${captured}[TRUNCATED]` : captured
+          },
         },
       })
     } catch (err) {
@@ -122,10 +153,25 @@ export const createChatCompletions = async (
   }
 
   if (payload.stream) {
+    if (streamOptions) return observeEvents(response, streamOptions)
     return events(response)
   }
 
   return (await response.json()) as ChatCompletionResponse
+}
+
+async function* observeEvents(
+  response: Response,
+  { signal, onFirstEvent }: { signal: AbortSignal; onFirstEvent: () => void },
+) {
+  let received = false
+  for await (const event of events(response, signal)) {
+    if (!received && event.data) {
+      received = true
+      onFirstEvent()
+    }
+    yield event
+  }
 }
 
 // Streaming types
@@ -154,6 +200,7 @@ export interface ChatCompletionChunk {
 interface Delta {
   content?: string | null
   reasoning_content?: string | null
+  reasoning_text?: string | null
   role?: "user" | "assistant" | "system" | "tool"
   tool_calls?: Array<{
     index: number
@@ -196,6 +243,7 @@ interface ResponseMessage {
   role: "assistant"
   content: string | null
   reasoning_content?: string | null
+  reasoning_text?: string | null
   tool_calls?: Array<ToolCall>
 }
 

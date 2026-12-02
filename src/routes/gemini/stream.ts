@@ -43,10 +43,43 @@ function collectToolDeltas(
   }
 }
 
+function completeToolParts(tools: Map<number, ToolCall>) {
+  const parts = [...tools]
+    .sort(([a], [b]) => a - b)
+    .map(([, call]) => {
+      if (!call.function.name)
+        throw new Error("Copilot returned an unnamed function call")
+      return geminiToolPart({
+        ...call,
+        id: call.id || `gemini_call_${crypto.randomUUID()}`,
+      })
+    })
+  tools.clear()
+  return parts
+}
+
+function textParts(
+  delta: Choice["delta"] | undefined,
+  includeThoughts?: boolean,
+) {
+  const parts: Array<{ text: string; thought?: true }> = []
+  const thought = delta?.reasoning_text || delta?.reasoning_content
+  if (includeThoughts && thought) parts.push({ text: thought, thought: true })
+  if (delta?.content) parts.push({ text: delta.content })
+  return parts
+}
+
 export async function* geminiStream(
   upstream: AsyncIterable<{ data?: string }>,
-  model: string,
-  onUsage: (usage: TelemetryUsage) => void,
+  {
+    model,
+    onUsage,
+    includeThoughts,
+  }: {
+    model: string
+    onUsage: (usage: TelemetryUsage) => void
+    includeThoughts?: boolean
+  },
 ) {
   const tools = new Map<number, ToolCall>()
   let usage: TelemetryUsage | undefined
@@ -71,22 +104,10 @@ export async function* geminiStream(
     if (!choice) continue
     if (choice.finish_reason) finish = choice.finish_reason
     collectToolDeltas(tools, choice.delta)
-    if (choice.delta?.content) yield candidate([{ text: choice.delta.content }])
+    for (const part of textParts(choice.delta, includeThoughts))
+      yield candidate([part])
     // Emit complete calls before the usage-only chunk, never partial JSON.
-    if (finish && tools.size > 0) {
-      const parts = [...tools]
-        .sort(([a], [b]) => a - b)
-        .map(([, call]) => {
-          if (!call.function.name)
-            throw new Error("Copilot returned an unnamed function call")
-          return geminiToolPart({
-            ...call,
-            id: call.id || `gemini_call_${crypto.randomUUID()}`,
-          })
-        })
-      tools.clear()
-      yield candidate(parts)
-    }
+    if (finish && tools.size > 0) yield candidate(completeToolParts(tools))
   }
   if (!finish) throw new Error("Copilot stream ended without a final status")
   yield {

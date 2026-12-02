@@ -305,10 +305,10 @@ function wrapResponseForCapture(
         }
       },
       cancel() {
-        fire()
         sourceReader.cancel().catch(() => {
           /* upstream already gone */
         })
+        fire()
       },
     })
     c.res = new Response(wrapped, {

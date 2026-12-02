@@ -63,6 +63,9 @@ export const geminiRequest = z.object({
       topP: z.number().optional(),
       stopSequences: z.array(z.string()).optional(),
       candidateCount: z.literal(1).optional(),
+      thinkingConfig: z
+        .object({ includeThoughts: z.boolean().optional() })
+        .optional(),
       responseMimeType: z.enum(["text/plain", "application/json"]).optional(),
       responseSchema: z.never().optional(),
       responseJsonSchema: z.never().optional(),
@@ -354,11 +357,17 @@ export function geminiUsage(usage: TelemetryUsage) {
   }
 }
 
-export function toGeminiResponse(response: ChatCompletionResponse) {
+export function toGeminiResponse(
+  response: ChatCompletionResponse,
+  includeThoughts = false,
+) {
   const choice = response.choices.at(0)
   if (!choice || ["error", "unknown"].includes(choice.finish_reason))
     return undefined
   const parts: Array<object> = []
+  const thought =
+    choice.message.reasoning_text || choice.message.reasoning_content
+  if (includeThoughts && thought) parts.push({ text: thought, thought: true })
   if (typeof choice.message.content === "string" && choice.message.content)
     parts.push({ text: choice.message.content })
   for (const call of choice.message.tool_calls ?? [])
