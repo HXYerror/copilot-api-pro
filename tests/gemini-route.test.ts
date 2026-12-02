@@ -18,6 +18,7 @@ let key: string
 let db: ReturnType<typeof initDb>
 let previousConfigPath: string
 let previousToken: typeof state.copilotToken
+let previousModels: typeof state.models
 
 beforeAll(async () => {
   const dir = await mkdtemp(join(tmpdir(), "gemini-route-test-"))
@@ -48,11 +49,14 @@ beforeAll(async () => {
   )
   key = createKey({ tier: "client", allowedModels: [alias] }).plain
   previousToken = state.copilotToken
+  previousModels = state.models
   state.copilotToken = "test-token"
+  state.models = undefined
 })
 
 afterAll(async () => {
   state.copilotToken = previousToken
+  state.models = previousModels
   closeDb(db)
   await loadConfig(previousConfigPath)
 })
@@ -69,6 +73,34 @@ function request(operation: string, body: unknown, apiKey?: string) {
 }
 
 describe("Gemini API", () => {
+  test("lists only authorized, enabled Gemini aliases for native discovery", async () => {
+    const url = "/v1beta/models"
+    expect((await server.request(url + `?key=${key}`)).status).toBe(401)
+    expect(redactGeminiQuery(`GET ${url}?key=${key} 401`)).toBe(
+      `GET ${url}?[REDACTED] 401`,
+    )
+    for (const headers of [
+      { "x-goog-api-key": key },
+      { authorization: `Bearer ${key}` },
+    ]) {
+      const response = await server.request(url, { headers })
+      expect(response.status).toBe(200)
+      expect(await response.json()).toEqual({
+        models: [
+          {
+            name: `models/${alias}`,
+            baseModelId: alias,
+            displayName: alias,
+            supportedGenerationMethods: [
+              "generateContent",
+              "streamGenerateContent",
+            ],
+          },
+        ],
+      })
+    }
+  })
+
   test("requires a proxy key and ignores query credentials", async () => {
     const operation = `${alias}:generateContent?key=${key}`
     expect((await request(operation, { contents })).status).toBe(401)

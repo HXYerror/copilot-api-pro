@@ -5563,8 +5563,11 @@ usageApp.get("/export.csv", (c) => {
 function isGeminiModelRoute(path$1) {
 	return path$1.startsWith("/v1beta/models/");
 }
+function acceptsGeminiKey(path$1) {
+	return path$1 === "/v1beta/models" || isGeminiModelRoute(path$1);
+}
 function redactGeminiQuery(url) {
-	return url.replaceAll(/(\/v1beta\/models\/[^?\s]+)\?\S*/g, "$1?[REDACTED]");
+	return url.replaceAll(/(\/v1beta\/models(?:\/[^?\s]*)?)\?\S*/g, "$1?[REDACTED]");
 }
 
 //#endregion
@@ -5680,7 +5683,7 @@ function rejectJson(c, message) {
 	} }, 401, AUTH_401_HEADERS);
 }
 const authMiddleware = async (c, next) => {
-	const geminiKey = isGeminiModelRoute(c.req.path) ? c.req.header("x-goog-api-key") : void 0;
+	const geminiKey = acceptsGeminiKey(c.req.path) ? c.req.header("x-goog-api-key") : void 0;
 	c.req.raw.headers.delete("x-api-key");
 	c.req.raw.headers.delete("x-goog-api-key");
 	c.req.raw.headers.delete("cookie");
@@ -7558,6 +7561,27 @@ function resolveGeminiAlias(c, alias) {
 	c.set("upstream_model", entry.upstream);
 	return entry.upstream;
 }
+geminiRoutes.get("/", (c) => {
+	const allowed = c.get("key").allowed_models;
+	const catalog = state.models?.data;
+	const byId = new Map(catalog?.map((model) => [model.id, model]));
+	const models = Object.entries(getConfig().models).flatMap(([alias, entry]) => {
+		if (!entry.enabled || !/^[\w.-]+$/.test(alias) || !/^gemini(?:-|$)/i.test(entry.upstream) || !isModelAllowed(allowed, alias) || getModelMode(entry.upstream) !== "chat") return [];
+		const upstream = byId.get(entry.upstream);
+		if (catalog && !upstream) return [];
+		const limits = upstream?.capabilities.limits;
+		return [{
+			name: `models/${alias}`,
+			baseModelId: alias,
+			displayName: alias,
+			version: upstream?.version,
+			inputTokenLimit: limits?.max_prompt_tokens,
+			outputTokenLimit: limits?.max_output_tokens,
+			supportedGenerationMethods: ["generateContent", "streamGenerateContent"]
+		}];
+	});
+	return c.json({ models });
+});
 async function generate(c, model, stream) {
 	const raw = await c.req.json().catch(() => void 0);
 	const input = geminiRequest.safeParse(raw);
