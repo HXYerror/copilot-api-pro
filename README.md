@@ -138,7 +138,7 @@ The Docker image includes:
 
 In the proxy's Models settings, configure enabled Gemini aliases that are
 available to your Copilot account, and issue a proxy key scoped to those
-aliases. For AGY CLI 1.5.20, use the gateway settings with the **server root**
+aliases. For AGY CLI 1.5.20 and 1.5.22, use the gateway settings with the **server root**
 (no `/v1`) and leave the wire protocol unset:
 
 ```sh
@@ -160,6 +160,15 @@ inline image input, and client-side function declarations/calls/results are
 translated to Copilot Chat Completions. Tool execution stays with the client.
 Use the `x-goog-api-key` header (as `agy` does) or a Bearer token; URL query
 keys are not accepted.
+
+If a reverse proxy sits in front of this service, use HTTP/1.1 on its
+connection to Bun and forward SSE without buffering. The Gemini stream sets
+`X-Accel-Buffering: no` so nginx can forward the opening heartbeat
+immediately. With nginx, put `proxy_http_version 1.1;` in the location that
+forwards to this service. With an HTTP/1.0 upstream connection, Bun may
+send the data but fail to terminate the stream cleanly after the final
+event. If the gateway buffers the response headers, AGY 1.5.22 can abort
+at 60 seconds before it receives any data.
 
 Use the Gemini-native route for AGY tool results containing images. An image
 path or MIME-type description without bytes cannot be translated. The bridge

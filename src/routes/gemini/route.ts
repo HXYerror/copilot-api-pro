@@ -295,10 +295,6 @@ function generateStream(
   // the first model event (which can arrive after the client's deadline).
   c.header("X-Accel-Buffering", "no")
   c.header("Cache-Control", "no-cache, no-transform")
-  // Let Bun frame and close the response for the negotiated HTTP version.
-  // A forced keep-alive makes an HTTP/1.0 hop wait for EOF after STOP.
-  c.header("Connection", undefined)
-  c.header("Transfer-Encoding", undefined)
   return c.res
 }
 
