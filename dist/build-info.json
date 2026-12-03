@@ -1,6 +1,6 @@
 {
   "version": "0.8.0",
-  "branch": "fix/gemini-first-response",
-  "commit": "431b033",
-  "commit_time": "2026-12-02T23:05:10+08:00"
+  "branch": "fix/gemini-sse-no-buffer",
+  "commit": "833b9da",
+  "commit_time": "2026-12-03T00:12:46+08:00"
 }

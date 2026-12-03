@@ -206,6 +206,8 @@ test("flushes a heartbeat before upstream headers and preserves a later HTTP err
       key,
     )
     expect(res.status).toBe(200)
+    expect(res.headers.get("x-accel-buffering")).toBe("no")
+    expect(res.headers.get("cache-control")).toBe("no-cache, no-transform")
     const reader = res.body?.getReader()
     if (!reader) throw new Error("Missing Gemini response stream")
     const first = await reader.read()

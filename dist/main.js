@@ -7730,7 +7730,7 @@ function generateStream(c, payload, includeThoughts) {
 		...c.get("trace_meta"),
 		gemini_stream: progress
 	});
-	return streamSSE(c, async (output) => {
+	c.res = streamSSE(c, async (output) => {
 		const deadline = new AbortController();
 		const timer = setTimeout(() => deadline.abort(), 12e4);
 		const fetchSignal = AbortSignal.any([signal, deadline.signal]);
@@ -7794,6 +7794,9 @@ function generateStream(c, payload, includeThoughts) {
 			}
 		});
 	});
+	c.header("X-Accel-Buffering", "no");
+	c.header("Cache-Control", "no-cache, no-transform");
+	return c.res;
 }
 async function handleGeminiError(c, error) {
 	if (error instanceof GeminiTranslationError) return errorResponse(c, 400, error.message);
