@@ -70,13 +70,20 @@ function chatHeaders(payload: ChatCompletionsPayload): Record<string, string> {
 export const createChatCompletions = async (
   payload: ChatCompletionsPayload,
   onUpstream?: UpstreamCaptureFn,
-  streamOptions?: {
-    signal: AbortSignal
-    onHeaders: () => void
-    onFirstEvent: () => void
+  options?: {
+    stream?: {
+      signal: AbortSignal
+      onHeaders: () => void
+      onFirstEvent: () => void
+    }
+    prepareBody?: (
+      payload: ChatCompletionsPayload,
+      body: string,
+    ) => Promise<{ payload: ChatCompletionsPayload; body: string }>
   },
 ) => {
   if (!state.copilotToken) throw new Error("Copilot token not found")
+  const { stream: streamOptions, prepareBody } = options ?? {}
 
   const headers = chatHeaders(payload)
   const sanitised = sanitiseCopilotChatPayload(payload)
@@ -93,13 +100,23 @@ export const createChatCompletions = async (
       { ...sanitised, stream_options: { include_usage: true } }
     : sanitised
 
+  const json = JSON.stringify(upstreamPayload)
+  const prepared = (await prepareBody?.(upstreamPayload, json)) ?? {
+    payload: upstreamPayload,
+    body: json,
+  }
   const url = `${copilotBaseUrl(state)}/chat/completions`
-  const request = { method: "POST", url, headers, body: upstreamPayload }
+  const request = {
+    method: "POST",
+    url,
+    headers,
+    body: prepared.payload,
+  }
   if (streamOptions) onUpstream?.({ req: request })
   const response = await fetch(url, {
     method: "POST",
     headers,
-    body: JSON.stringify(upstreamPayload),
+    body: prepared.body,
     signal: streamOptions?.signal,
   })
   streamOptions?.onHeaders()

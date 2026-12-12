@@ -22,6 +22,7 @@ import {
   type UpstreamCaptureFn,
 } from "~/services/copilot/create-chat-completions"
 
+import { fitGeminiImageBudget, GeminiBodyLimitError } from "./image-budget"
 import { geminiStream } from "./stream"
 import {
   GeminiTranslationError,
@@ -45,6 +46,7 @@ const errorNames: Partial<Record<number, string>> = {
   401: "UNAUTHENTICATED",
   403: "PERMISSION_DENIED",
   404: "NOT_FOUND",
+  413: "RESOURCE_EXHAUSTED",
   429: "RESOURCE_EXHAUSTED",
   499: "CANCELLED",
   500: "INTERNAL",
@@ -153,6 +155,7 @@ async function generate(c: GeminiContext, model: string, stream: boolean) {
   const response = await createChatCompletions(
     payload,
     c.get("trace_capture_upstream"),
+    { prepareBody: prepareBody(c) },
   )
   if (Symbol.asyncIterator in response)
     return errorResponse(c, 502, "Copilot returned an unexpected stream")
@@ -161,6 +164,19 @@ async function generate(c: GeminiContext, model: string, stream: boolean) {
   if (!body)
     return errorResponse(c, 502, "Copilot returned no compatible candidate")
   return c.json(body)
+}
+
+function prepareBody(c: GeminiContext, signal = c.req.raw.signal) {
+  return async (payload: ChatCompletionsPayload, body: string) => {
+    const prepared = await fitGeminiImageBudget(payload, body, signal)
+    if (prepared.compression) {
+      c.set("trace_meta", {
+        ...c.get("trace_meta"),
+        gemini_image_compression: prepared.compression,
+      })
+    }
+    return prepared
+  }
 }
 
 type StreamFailure = NonNullable<TelemetryVar["stream_failure"]>
@@ -179,6 +195,8 @@ function classifyStreamFailure(
 ): StreamFailure {
   if (cancelled) return { status: 499, tag: "client_aborted" }
   if (timedOut) return { status: 504, tag: "upstream_header_timeout" }
+  if (error instanceof GeminiBodyLimitError)
+    return { status: 413, tag: "payload_too_large" }
   if (error instanceof HTTPError)
     return { status: error.response.status, tag: "upstream_http_error" }
   return {
@@ -189,6 +207,7 @@ function classifyStreamFailure(
 }
 
 function streamErrorMessage(error: unknown, failure: StreamFailure) {
+  if (error instanceof GeminiBodyLimitError) return error.message
   if (error instanceof HTTPError) return upstreamErrorMessage(error)
   if (failure.status === 504) return "Timed out waiting for Copilot response"
   if (failure.tag === "upstream_connection_error")
@@ -243,14 +262,17 @@ function generateStream(
           { ...payload, stream: true },
           c.get("trace_capture_upstream"),
           {
-            signal: fetchSignal,
-            onHeaders: () => {
-              clearTimeout(timer)
-              progress.upstream_headers_ms = elapsed()
+            stream: {
+              signal: fetchSignal,
+              onHeaders: () => {
+                clearTimeout(timer)
+                progress.upstream_headers_ms = elapsed()
+              },
+              onFirstEvent: () => {
+                progress.upstream_first_event_ms = elapsed()
+              },
             },
-            onFirstEvent: () => {
-              progress.upstream_first_event_ms = elapsed()
-            },
+            prepareBody: prepareBody(c, fetchSignal),
           },
         )
         clearTimeout(timer)
@@ -299,6 +321,9 @@ function generateStream(
 }
 
 async function handleGeminiError(c: GeminiContext, error: unknown) {
+  if (error instanceof GeminiBodyLimitError) {
+    return errorResponse(c, 413, error.message)
+  }
   if (error instanceof GeminiTranslationError) {
     return errorResponse(c, 400, error.message)
   }
