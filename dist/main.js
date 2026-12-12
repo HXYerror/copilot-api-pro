@@ -7006,26 +7006,32 @@ function chatHeaders(payload) {
 		"X-Initiator": isAgentCall$1 ? "agent" : "user"
 	};
 }
-const createChatCompletions = async (payload, onUpstream, streamOptions) => {
+const createChatCompletions = async (payload, onUpstream, options) => {
 	if (!state.copilotToken) throw new Error("Copilot token not found");
+	const { stream: streamOptions, prepareBody: prepareBody$1 } = options ?? {};
 	const headers = chatHeaders(payload);
 	const sanitised = sanitiseCopilotChatPayload(payload);
 	const upstreamPayload = payload.stream === true && payload.stream_options === void 0 ? {
 		...sanitised,
 		stream_options: { include_usage: true }
 	} : sanitised;
+	const json = JSON.stringify(upstreamPayload);
+	const prepared = await prepareBody$1?.(upstreamPayload, json) ?? {
+		payload: upstreamPayload,
+		body: json
+	};
 	const url = `${copilotBaseUrl(state)}/chat/completions`;
 	const request = {
 		method: "POST",
 		url,
 		headers,
-		body: upstreamPayload
+		body: prepared.payload
 	};
 	if (streamOptions) onUpstream?.({ req: request });
 	const response = await fetch(url, {
 		method: "POST",
 		headers,
-		body: JSON.stringify(upstreamPayload),
+		body: prepared.body,
 		signal: streamOptions?.signal
 	});
 	streamOptions?.onHeaders();
@@ -7269,6 +7275,126 @@ embeddingRoutes.post("/", async (c) => {
 		return await forwardError(c, error);
 	}
 });
+
+//#endregion
+//#region src/routes/gemini/image-budget.ts
+const COPILOT_GEMINI_BODY_LIMIT = 5 * 1024 * 1024;
+const COPILOT_GEMINI_COMPRESSION_TARGET = 4 * 1024 * 1024;
+var GeminiBodyLimitError = class extends Error {
+	constructor() {
+		super("Copilot's 5 MiB request limit could not be met by compressing images. Reduce image size or start a shorter conversation.");
+		this.name = "GeminiBodyLimitError";
+	}
+};
+const staticImage = /^data:image\/(jpeg|png|webp);base64,/;
+const passes = [
+	{ quality: 78 },
+	{
+		quality: 68,
+		edge: 1536
+	},
+	{
+		quality: 58,
+		edge: 1024
+	}
+];
+function groupImages(original) {
+	const groups = /* @__PURE__ */ new Map();
+	return {
+		payload: {
+			...original,
+			messages: original.messages.map((message) => {
+				if (!Array.isArray(message.content)) return message;
+				return {
+					...message,
+					content: message.content.map((part$1) => {
+						if (part$1.type !== "image_url" || !staticImage.test(part$1.image_url.url)) return part$1;
+						const input = part$1.image_url.url;
+						const copy = {
+							...part$1,
+							image_url: { ...part$1.image_url }
+						};
+						const group = groups.get(input) ?? {
+							input,
+							current: input,
+							parts: []
+						};
+						group.parts.push(copy);
+						groups.set(input, group);
+						return copy;
+					})
+				};
+			})
+		},
+		groups: [...groups.values()]
+	};
+}
+async function encode(sharp, url, { quality, edge }) {
+	const source = Buffer.from(url.slice(url.indexOf(",") + 1), "base64");
+	const image$1 = sharp(source, { limitInputPixels: 24e6 });
+	const { format, pages } = await image$1.metadata();
+	if (format !== staticImage.exec(url)?.[1] || (pages ?? 1) > 1) return void 0;
+	image$1.autoOrient();
+	if (edge) image$1.resize(edge, edge, {
+		fit: "inside",
+		withoutEnlargement: true
+	});
+	return "data:image/webp;base64," + (await image$1.webp({
+		quality,
+		effort: 2
+	}).toBuffer()).toString("base64");
+}
+function finalizeCompression(payload, before, groups) {
+	const body = JSON.stringify(payload);
+	const after = Buffer.byteLength(body);
+	if (after > COPILOT_GEMINI_BODY_LIMIT) throw new GeminiBodyLimitError();
+	return {
+		payload,
+		body,
+		compression: {
+			before_bytes: before,
+			after_bytes: after,
+			images: groups.reduce((count$1, item) => count$1 + (item.current !== item.input ? item.parts.length : 0), 0)
+		}
+	};
+}
+/**
+* Budget the exact Copilot JSON after adding defaults. Only replace inline
+* static images; keep text, tool history and image positions intact.
+*/
+async function fitGeminiImageBudget(original, wireBody, signal) {
+	const before = Buffer.byteLength(wireBody);
+	if (before <= COPILOT_GEMINI_BODY_LIMIT) return {
+		payload: original,
+		body: wireBody
+	};
+	const { payload, groups } = groupImages(original);
+	const imageBytes = groups.reduce((total, group) => total + group.input.length * group.parts.length, 0);
+	const fixedBytes = before - imageBytes;
+	if (fixedBytes >= COPILOT_GEMINI_BODY_LIMIT) throw new GeminiBodyLimitError();
+	const target = fixedBytes >= COPILOT_GEMINI_COMPRESSION_TARGET ? COPILOT_GEMINI_BODY_LIMIT : COPILOT_GEMINI_COMPRESSION_TARGET;
+	const { default: sharp } = await import("sharp");
+	const ordered = groups.sort((a, b) => b.input.length * b.parts.length - a.input.length * a.parts.length);
+	const skipped = /* @__PURE__ */ new Set();
+	let bytes = before;
+	for (const pass of passes) for (const group of ordered) {
+		signal?.throwIfAborted();
+		if (skipped.has(group)) continue;
+		const url = await encode(sharp, group.input, pass).catch(() => void 0);
+		signal?.throwIfAborted();
+		if (!url) {
+			skipped.add(group);
+			continue;
+		}
+		const saving = group.current.length - url.length;
+		if (saving <= 0) continue;
+		group.current = url;
+		for (const part$1 of group.parts) part$1.image_url.url = url;
+		bytes -= saving * group.parts.length;
+		if (bytes <= target) return finalizeCompression(payload, before, ordered);
+	}
+	return finalizeCompression(payload, before, ordered);
+}
 
 //#endregion
 //#region src/routes/gemini/translation.ts
@@ -7627,6 +7753,7 @@ const errorNames = {
 	401: "UNAUTHENTICATED",
 	403: "PERMISSION_DENIED",
 	404: "NOT_FOUND",
+	413: "RESOURCE_EXHAUSTED",
 	429: "RESOURCE_EXHAUSTED",
 	499: "CANCELLED",
 	500: "INTERNAL",
@@ -7685,12 +7812,22 @@ async function generate(c, model, stream) {
 	const includeThoughts = input.data.generationConfig?.thinkingConfig?.includeThoughts;
 	const payload = toChatPayload(model, input.data);
 	if (stream) return generateStream(c, payload, includeThoughts);
-	const response = await createChatCompletions(payload, c.get("trace_capture_upstream"));
+	const response = await createChatCompletions(payload, c.get("trace_capture_upstream"), { prepareBody: prepareBody(c) });
 	if (Symbol.asyncIterator in response) return errorResponse(c, 502, "Copilot returned an unexpected stream");
 	c.set("usage", readCopilotUsage(response));
 	const body = toGeminiResponse(response, includeThoughts);
 	if (!body) return errorResponse(c, 502, "Copilot returned no compatible candidate");
 	return c.json(body);
+}
+function prepareBody(c, signal = c.req.raw.signal) {
+	return async (payload, body) => {
+		const prepared = await fitGeminiImageBudget(payload, body, signal);
+		if (prepared.compression) c.set("trace_meta", {
+			...c.get("trace_meta"),
+			gemini_image_compression: prepared.compression
+		});
+		return prepared;
+	};
 }
 function classifyStreamFailure(error, { cancelled, timedOut, receivedHeaders }) {
 	if (cancelled) return {
@@ -7700,6 +7837,10 @@ function classifyStreamFailure(error, { cancelled, timedOut, receivedHeaders }) 
 	if (timedOut) return {
 		status: 504,
 		tag: "upstream_header_timeout"
+	};
+	if (error instanceof GeminiBodyLimitError) return {
+		status: 413,
+		tag: "payload_too_large"
 	};
 	if (error instanceof HTTPError) return {
 		status: error.response.status,
@@ -7711,6 +7852,7 @@ function classifyStreamFailure(error, { cancelled, timedOut, receivedHeaders }) 
 	};
 }
 function streamErrorMessage(error, failure) {
+	if (error instanceof GeminiBodyLimitError) return error.message;
 	if (error instanceof HTTPError) return upstreamErrorMessage(error);
 	if (failure.status === 504) return "Timed out waiting for Copilot response";
 	if (failure.tag === "upstream_connection_error") return "Could not connect to Copilot";
@@ -7752,14 +7894,17 @@ function generateStream(c, payload, includeThoughts) {
 					...payload,
 					stream: true
 				}, c.get("trace_capture_upstream"), {
-					signal: fetchSignal,
-					onHeaders: () => {
-						clearTimeout(timer);
-						progress.upstream_headers_ms = elapsed();
+					stream: {
+						signal: fetchSignal,
+						onHeaders: () => {
+							clearTimeout(timer);
+							progress.upstream_headers_ms = elapsed();
+						},
+						onFirstEvent: () => {
+							progress.upstream_first_event_ms = elapsed();
+						}
 					},
-					onFirstEvent: () => {
-						progress.upstream_first_event_ms = elapsed();
-					}
+					prepareBody: prepareBody(c, fetchSignal)
 				});
 				clearTimeout(timer);
 				if (!(Symbol.asyncIterator in response)) throw new Error("Copilot returned an unexpected response");
@@ -7799,6 +7944,7 @@ function generateStream(c, payload, includeThoughts) {
 	return c.res;
 }
 async function handleGeminiError(c, error) {
+	if (error instanceof GeminiBodyLimitError) return errorResponse(c, 413, error.message);
 	if (error instanceof GeminiTranslationError) return errorResponse(c, 400, error.message);
 	if (error instanceof HTTPError) return errorResponse(c, error.response.status, await upstreamErrorMessage(error));
 	consola.error("Gemini text request failed:", error);
