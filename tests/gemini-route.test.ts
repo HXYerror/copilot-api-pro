@@ -2,11 +2,19 @@ import { afterAll, beforeAll, describe, expect, spyOn, test } from "bun:test"
 import { mkdtemp, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
+import sharp from "sharp"
+
+import type { ChatCompletionsPayload } from "~/services/copilot/create-chat-completions"
 
 import { getConfig, loadConfig } from "~/lib/config-store"
 import { closeDb, initDb } from "~/lib/db"
 import { redactGeminiQuery } from "~/lib/gemini-api"
 import { state } from "~/lib/state"
+import {
+  COPILOT_GEMINI_BODY_LIMIT,
+  COPILOT_GEMINI_COMPRESSION_TARGET,
+  fitGeminiImageBudget,
+} from "~/routes/gemini/image-budget"
 import { server } from "~/server"
 import { createKey } from "~/services/keys"
 
@@ -71,6 +79,156 @@ function request(operation: string, body: unknown, apiKey?: string) {
     body: JSON.stringify(body),
   })
 }
+
+describe("Gemini request body budget", () => {
+  test("fits the actual Copilot wire budget while retaining repeated inline images", async () => {
+    const png = await sharp({
+      create: {
+        width: 900,
+        height: 900,
+        channels: 3,
+        background: "gray",
+        noise: { type: "gaussian", mean: 128, sigma: 48 },
+      },
+    })
+      .png()
+      .toBuffer()
+    const image = {
+      inlineData: { mimeType: "image/png", data: png.toString("base64") },
+    }
+    const parts = [{ text: "first" }, image, image, { text: "last" }]
+    const fetchSpy = spyOn(globalThis, "fetch").mockImplementation(
+      Object.assign(
+        () =>
+          Promise.resolve(
+            new Response("data: [DONE]\n\n", {
+              headers: { "content-type": "text/event-stream" },
+            }),
+          ),
+        { preconnect: globalThis.fetch.preconnect },
+      ),
+    )
+    try {
+      const small = await request(
+        `${alias}:streamGenerateContent`,
+        {
+          contents: [{ role: "user", parts: [{ text: "first" }, image] }],
+        },
+        key,
+      )
+      await small.text()
+      const smallBody = fetchSpy.mock.calls[0]?.[1]?.body as string
+      expect(smallBody).toContain(
+        "data:image/png;base64," + image.inlineData.data,
+      )
+      const large = await request(
+        `${alias}:streamGenerateContent`,
+        {
+          contents: [
+            { role: "user", parts },
+            { role: "user", parts: [image] },
+          ],
+        },
+        key,
+      )
+      await large.text()
+      expect(fetchSpy).toHaveBeenCalledTimes(2)
+      const body = fetchSpy.mock.calls[1]?.[1]?.body as string
+      expect(Buffer.byteLength(body)).toBeLessThanOrEqual(
+        COPILOT_GEMINI_COMPRESSION_TARGET,
+      )
+      const sent = JSON.parse(body) as ChatCompletionsPayload
+      const all = sent.messages.flatMap((message) =>
+        Array.isArray(message.content) ? message.content : [],
+      )
+      expect(all.map((part) => part.type)).toEqual([
+        "text",
+        "image_url",
+        "image_url",
+        "text",
+        "image_url",
+      ])
+      expect(
+        all.flatMap((part) => (part.type === "text" ? [part.text] : [])),
+      ).toEqual(["first", "last"])
+      const urls = all.flatMap((part) =>
+        part.type === "image_url" ? [part.image_url.url] : [],
+      )
+      expect(new Set(urls).size).toBe(1)
+      expect(urls[0]).toStartWith("data:image/webp;base64,")
+      const encoded = Buffer.from(urls[0].split(",")[1], "base64")
+      expect(await sharp(encoded).metadata()).toMatchObject({
+        width: 900,
+        height: 900,
+      })
+      expect(sent.stream_options).toEqual({ include_usage: true })
+    } finally {
+      fetchSpy.mockRestore()
+    }
+  })
+
+  test("does not enforce the soft target on requests that can only fit below the hard limit", async () => {
+    const png = await sharp({
+      create: { width: 1000, height: 1000, channels: 3, background: "red" },
+    })
+      .png()
+      .toBuffer()
+    const text = "x".repeat(COPILOT_GEMINI_BODY_LIMIT - 8_000)
+    const payload: ChatCompletionsPayload = {
+      model,
+      messages: [
+        {
+          role: "user",
+          content: [
+            { type: "text", text },
+            {
+              type: "image_url",
+              image_url: {
+                url: "data:image/png;base64," + png.toString("base64"),
+              },
+            },
+          ],
+        },
+      ],
+    }
+    const original = JSON.stringify(payload)
+    expect(Buffer.byteLength(original)).toBeGreaterThan(
+      COPILOT_GEMINI_BODY_LIMIT,
+    )
+    const fitted = await fitGeminiImageBudget(payload, original)
+    expect(Buffer.byteLength(fitted.body)).toBeGreaterThan(
+      COPILOT_GEMINI_COMPRESSION_TARGET,
+    )
+    expect(Buffer.byteLength(fitted.body)).toBeLessThanOrEqual(
+      COPILOT_GEMINI_BODY_LIMIT,
+    )
+    expect(fitted.body).toContain(text)
+    expect(fitted.body).toContain("data:image/webp;base64,")
+  })
+
+  test("rejects oversized non-compressible requests in both Gemini modes without forwarding", async () => {
+    const fetchSpy = spyOn(globalThis, "fetch")
+    try {
+      const payload = {
+        contents: [{ role: "user", parts: [{ text: "明".repeat(1_750_000) }] }],
+      }
+      const result = await request(`${alias}:generateContent`, payload, key)
+      expect(result.status).toBe(413)
+      expect(await result.json()).toMatchObject({
+        error: { code: 413, status: "RESOURCE_EXHAUSTED" },
+      })
+      const streamed = await request(
+        `${alias}:streamGenerateContent`,
+        payload,
+        key,
+      )
+      expect(await streamed.text()).toContain('"code":413')
+      expect(fetchSpy).not.toHaveBeenCalled()
+    } finally {
+      fetchSpy.mockRestore()
+    }
+  })
+})
 
 describe("Gemini API", () => {
   test("lists only authorized, enabled Gemini aliases for native discovery", async () => {

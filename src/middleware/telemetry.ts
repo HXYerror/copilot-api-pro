@@ -62,6 +62,7 @@ export type TelemetryVar = KeyVar & {
       | "upstream_http_error"
       | "upstream_connection_error"
       | "upstream_stream_error"
+      | "payload_too_large"
       | "client_aborted"
   }
 }

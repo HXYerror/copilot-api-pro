@@ -161,6 +161,15 @@ translated to Copilot Chat Completions. Tool execution stays with the client.
 Use the `x-goog-api-key` header (as `agy` does) or a Bearer token; URL query
 keys are not accepted.
 
+When the translated Copilot request exceeds 5 MiB, the Gemini bridge tries
+to compress inline JPEG, PNG and static WebP images toward a 4 MiB target.
+It starts with WebP quality 78 at the original resolution and reduces
+resolution only if needed. Requests already within 5 MiB are unchanged. Text,
+tool history, and image order are preserved. If the body still cannot fit
+(for example, because text alone is too large), the bridge returns a 413
+without sending the oversized request upstream. This does not change any
+request size limit on a reverse proxy in front of this service.
+
 If a reverse proxy sits in front of this service, use HTTP/1.1 on its
 connection to Bun and forward SSE without buffering. The Gemini stream sets
 `X-Accel-Buffering: no` so nginx can forward the opening heartbeat
